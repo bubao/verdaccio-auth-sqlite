@@ -1,0 +1,35 @@
+# Verdaccio 配置示例（配合 verdaccio-auth-sqlite 使用）
+# 放置于 Verdaccio 的配置目录，例如 /opt/verdaccio/config.yaml
+
+storage: ./storage
+plugins: ./plugins          # Verdaccio 5 默认插件目录；本地 node_modules 安装时可不配
+
+web:
+  title: Private Registry (auth-sqlite)
+
+auth:
+  auth-sqlite:
+    # SQLite 文件位置——数据库地址的唯一来源，插件打开时自动建表。
+    # 相对路径以 Verdaccio 进程 cwd 为基准，生产建议绝对路径：
+    url: file:/opt/verdaccio/data/verdaccio.db
+    # PBKDF2 盐值：长随机串，妥善保管；轮换会使存量账号失效。
+    password_secret: change-me-to-a-long-random-string
+
+log:
+  type: stdout
+  format: pretty
+  level: http
+
+uplinks:
+  npmjs:
+    url: https://registry.npmjs.org/
+
+packages:
+  '@*/*':
+    access: $all
+    publish: $authenticated
+    proxy: npmjs
+  '**':
+    access: $all
+    publish: $authenticated
+    proxy: npmjs

@@ -1,4 +1,5 @@
 module.exports = {
-  name: 'verdaccio-<%= name %>',
-  preset: 'ts-jest',
+	preset: 'ts-jest',
+	testEnvironment: 'node',
+	testMatch: ['**/src/**/*.test.ts'],
 };
