@@ -1,9 +1,16 @@
 {
 	"name": "verdaccio-auth-sqlite",
-	"version": "0.0.1",
+	"version": "0.0.2",
 	"description": "Verdaccio auth plugin backed by SQLite (better-sqlite3)",
 	"main": "lib/src/index.js",
 	"types": "lib/src/index.d.ts",
+	"exports": {
+		".": {
+			"types": "./lib/src/index.d.ts",
+			"require": "./lib/src/index.js",
+			"import": "./lib/src/index.js"
+		}
+	},
 	"engines": {
 		"node": "^20.19 || ^22.12 || >=24"
 	},
@@ -44,11 +51,26 @@
 		"lint": "eslint \"**/*.{js,mjs,ts}\"",
 		"prepare": "pnpm build",
 		"prepack": "pnpm build",
+		"prepublishOnly": "pnpm lint && pnpm test:coverage && pnpm build && npm pack --dry-run",
+		"test:coverage": "jest --coverage",
 		"user:add": "node scripts/users.mjs add",
 		"user:list": "node scripts/users.mjs list",
 		"user:get": "node scripts/users.mjs get",
 		"user:passwd": "node scripts/users.mjs passwd",
 		"user:set-role": "node scripts/users.mjs set-role",
-		"user:remove": "node scripts/users.mjs remove"
+		"user:remove": "node scripts/users.mjs remove",
+		"group:add": "node scripts/users.mjs group:add",
+		"group:rename": "node scripts/users.mjs group:rename",
+		"group:remove": "node scripts/users.mjs group:remove",
+		"group:list": "node scripts/users.mjs group:list",
+		"group:members": "node scripts/users.mjs group:members",
+		"group:add-member": "node scripts/users.mjs group:add-member",
+		"group:remove-member": "node scripts/users.mjs group:remove-member",
+		"grant": "node scripts/users.mjs grant",
+		"revoke": "node scripts/users.mjs revoke",
+		"pkg:list": "node scripts/users.mjs pkg:list",
+		"audit:list": "node scripts/users.mjs audit:list",
+		"user:export": "node scripts/users.mjs export",
+		"user:import": "node scripts/users.mjs import"
 	}
 }

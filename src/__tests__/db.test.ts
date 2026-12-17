@@ -36,6 +36,36 @@ describe('SqliteStore', () => {
 		alias.close();
 	});
 
+	test('连接启用 WAL 与 busy_timeout', () => {
+		expect((raw.pragma('journal_mode', { simple: true }) as unknown as string).toLowerCase()).toBe('wal');
+		expect(raw.pragma('busy_timeout', { simple: true })).toBe(5000);
+	});
+
+	test.each([
+		['纯相对路径', 'plain.db'],
+		['file: 相对路径', 'file:rel.db'],
+		['file::memory: 内存库', 'file::memory:'],
+	])('url 形式 %s 均可正常打开并自动建表', (_label, url) => {
+		const previous = process.cwd();
+		process.chdir(dir); // 相对路径以 cwd 为基准，限制在临时目录内
+		const alias = new SqliteStore(url);
+		try {
+			expect(alias.countUsers()).toBe(0);
+		} finally {
+			alias.close();
+			process.chdir(previous);
+		}
+	});
+
+	test('file: 绝对路径可正常打开并自动建表', () => {
+		const alias = new SqliteStore(`file:${join(dir, 'abs.db')}`);
+		try {
+			expect(alias.countUsers()).toBe(0);
+		} finally {
+			alias.close();
+		}
+	});
+
 	test('创建用户后可按凭据与用户名查询', () => {
 		store.createUser({ username: 'alice', password: 'hash-a', role: 'admin' });
 		expect(store.findByUsername('alice')?.role).toBe('admin');
@@ -104,6 +134,77 @@ describe('SqliteStore', () => {
 		expect(store.isPackageGranted(bob, 'pkg')).toBe(false);
 	});
 
+	test('分组：创建 / 查询 / 重命名 / 成员维护', () => {
+		const alice = store.createUser({ username: 'alice', password: 'h', role: 'admin' });
+		const bob = store.createUser({ username: 'bob', password: 'h' });
+		store.createGroup('team-a', alice.id);
+		expect(store.listGroups().map(group => group.name)).toEqual(['team-a']);
+		const group = store.findGroupByName('team-a');
+		expect(group?.owner_id).toBe(alice.id);
+		expect(() => store.createGroup('team-a', bob.id)).toThrow(/UNIQUE constraint failed/);
+
+		store.addGroupMember(group!.id, bob.id);
+		expect(store.groupMembers(group!.id)).toEqual(['bob']);
+		expect(() => store.addGroupMember(group!.id, bob.id)).toThrow(/UNIQUE constraint failed/);
+
+		store.renameGroup(group!.id, 'team-b');
+		expect(store.findGroupByName('team-b')).not.toBeNull();
+		expect(store.findGroupByName('team-a')).toBeNull();
+
+		store.removeGroupMember(group!.id, bob.id);
+		expect(store.groupMembers(group!.id)).toEqual([]);
+	});
+
+	test('包授权：用户直授与分组授予、撤销及幂等，isPackageGranted 联动', () => {
+		const alice = store.createUser({ username: 'alice', password: 'h', role: 'admin' });
+		const bob = store.createUser({ username: 'bob', password: 'h' });
+		const carol = store.createUser({ username: 'carol', password: 'h' });
+		const group = store.createGroup('team-x', alice.id);
+		store.addGroupMember(group.id, bob.id);
+
+		const pkgId = store.registerPackage('pkg');
+		expect(store.findPackageByName('pkg')?.id).toBe(pkgId);
+
+		// 未登记授权记录时放行（语义：无记录 = 开放）
+		expect(store.isPackageGranted(carol, 'pkg')).toBe(true);
+
+		store.grantPackageToGroup(pkgId, group.id);
+		expect(store.isPackageGranted(bob, 'pkg')).toBe(true);
+		// 幂等：重复授予不新增行
+		store.grantPackageToGroup(pkgId, group.id);
+		expect(store.listPackageGrants('pkg')).toHaveLength(1);
+
+		store.grantPackageToUser(pkgId, carol.id);
+		expect(store.isPackageGranted(carol, 'pkg')).toBe(true);
+		expect(store.listPackageGrants('pkg')).toEqual([
+			{ package: 'pkg', username: 'alice', group: 'team-x' },
+			{ package: 'pkg', username: 'carol', group: null },
+		]);
+
+		store.revokePackageFromGroup(pkgId, group.id);
+		expect(store.isPackageGranted(bob, 'pkg')).toBe(false);
+		expect(store.isPackageGranted(carol, 'pkg')).toBe(true);
+		store.revokePackageFromUser(pkgId, carol.id);
+		expect(store.listPackageGrants('pkg')).toEqual([]);
+		expect(() => store.grantPackageToGroup(pkgId, 999)).toThrow(/不存在/);
+	});
+
+	test('删除分组级联清理成员与分组授权（不转为拥有者直授）', () => {
+		const alice = store.createUser({ username: 'alice', password: 'h', role: 'admin' });
+		const bob = store.createUser({ username: 'bob', password: 'h' });
+		const group = store.createGroup('team-x', alice.id);
+		store.addGroupMember(group.id, bob.id);
+		const pkgId = store.registerPackage('pkg');
+		store.grantPackageToGroup(pkgId, group.id);
+
+		store.deleteGroupCascade(group.id);
+		expect(store.findGroupByName('team-x')).toBeNull();
+		expect(store.groupMembers(group.id)).toEqual([]);
+		// 分组授权行被删除而非置空转成 alice 直授
+		expect(store.listPackageGrants('pkg')).toEqual([]);
+		expect(raw.prepare('SELECT COUNT(*) AS n FROM packages_access WHERE user_id = ? AND group_id IS NULL').get(alice.id)).toMatchObject({ n: 0 });
+	});
+
 	test('listUsers 按 id 升序返回摘要且不含口令', () => {
 		store.createUser({ username: 'alice', password: 'hash-a', role: 'admin' });
 		store.createUser({ username: 'bob', password: 'hash-b', role: 'user' });
@@ -123,6 +224,49 @@ describe('SqliteStore', () => {
 				.filter(Boolean)
 				.sort();
 		expect(normalize(initSql)).toEqual(normalize(SCHEMA_SQL));
+	});
+
+	test('listUserRecords 返回含口令哈希的完整记录（仅管理导出用）', () => {
+		store.createUser({ username: 'alice', password: 'hash-a', role: 'admin' });
+		const rows = store.listUserRecords();
+		expect(rows).toHaveLength(1);
+		expect(rows[0]).toMatchObject({ username: 'alice', password: 'hash-a', role: 'admin' });
+	});
+
+	test('findPackageByName / listPackageGrants 的空结果分支', () => {
+		expect(store.findPackageByName('nope')).toBeNull();
+		expect(store.listPackageGrants()).toEqual([]);
+	});
+
+	test('audit_events：记录、倒序查询与 limit', () => {
+		expect(store.listAuditEvents()).toEqual([]);
+		// 不带任何可选字段（覆盖默认空值序列化）
+		store.recordAuditEvent('custom.event');
+		expect(store.listAuditEvents(1)[0]).toMatchObject({ event: 'custom.event', username: null, package: null, detail: null });
+		store.recordAuditEvent('auth.success', { username: 'alice' });
+		store.recordAuditEvent('access.denied', { username: 'alice', packageName: 'pkg', detail: { reason: 'no grant' } });
+		const rows = store.listAuditEvents();
+		expect(rows).toHaveLength(3);
+		expect(rows[0]).toMatchObject({ event: 'access.denied', username: 'alice', package: 'pkg' });
+		expect(JSON.parse(rows[0].detail!)).toEqual({ reason: 'no grant' });
+		expect(rows[1].event).toBe('auth.success');
+		expect(rows[2].event).toBe('custom.event');
+		store.recordAuditEvent('auth.failure', { username: 'bob', detail: { fails: 3 } });
+		expect(store.listAuditEvents(1)).toHaveLength(1);
+		expect(store.listAuditEvents(2).map(row => row.event)).toEqual(['auth.failure', 'access.denied']);
+	});
+
+	test('login_attempts：失败计数写入、更新与清除', () => {
+		store.createUser({ username: 'alice', password: 'h' });
+		expect(store.getLoginAttempt('alice')).toBeNull();
+		store.setLoginAttempt('alice', 3, null);
+		expect(store.getLoginAttempt('alice')).toMatchObject({ username: 'alice', fails: 3, locked_until: null });
+		// 达到阈值后写入锁定截止时间（upsert 覆盖）
+		const until = Date.now() + 15 * 60_000;
+		store.setLoginAttempt('alice', 0, until);
+		expect(store.getLoginAttempt('alice')).toMatchObject({ fails: 0, locked_until: until });
+		store.clearLoginAttempt('alice');
+		expect(store.getLoginAttempt('alice')).toBeNull();
 	});
 
 	test('ownedGroupCount 统计用户拥有的分组数（删除保护依据）', () => {

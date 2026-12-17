@@ -17,7 +17,7 @@ function buildConfig(overrides: Record<string, unknown> = {}): any {
 	return {
 		auth: {
 			[PLUGIN_KEY]: {
-				url: 'file:./test.db',
+				url: 'file::memory:',
 				password_secret: 'secret',
 				...overrides,
 			},
@@ -46,6 +46,11 @@ function mockStore(): any {
 		ownedGroupCount: jest.fn(),
 		isPackageGranted: jest.fn(),
 		deleteUserCascade: jest.fn(),
+		getLoginAttempt: jest.fn(),
+		setLoginAttempt: jest.fn(),
+		clearLoginAttempt: jest.fn(),
+		recordAuditEvent: jest.fn(),
+		listAuditEvents: jest.fn(),
 	};
 }
 
@@ -59,6 +64,9 @@ describe('AuthSqlitePlugin', () => {
 			);
 			expect((plugin as any).password_secret).toBe('');
 			expect((plugin as any).allow_registration).toBe(true);
+			expect((plugin as any).max_login_failures).toBe(5);
+			expect((plugin as any).lockout_minutes).toBe(15);
+			expect((plugin as any).audit_enabled).toBe(true);
 		} finally {
 			rmSync(dir, { recursive: true, force: true });
 		}
@@ -111,6 +119,8 @@ describe('AuthSqlitePlugin', () => {
 
 	test('authenticate 成功返回其所在分组名', async () => {
 		const store = mockStore();
+		store.findByUsername.mockReturnValue({ id: 1, username: 'alice' });
+		store.getLoginAttempt.mockReturnValue(null);
 		store.findByCredentials.mockReturnValue({ id: 1, username: 'alice' });
 		store.groupsOf.mockReturnValue(['g1']);
 		const plugin = createPlugin(store);
@@ -119,15 +129,153 @@ describe('AuthSqlitePlugin', () => {
 		expect(cb).toHaveBeenCalledWith(null, ['g1']);
 	});
 
-	test('authenticate 口令错误时回传错误', async () => {
+	test('authenticate 口令错误时回传错误并累计失败次数', async () => {
 		const store = mockStore();
+		store.findByUsername.mockReturnValue({ id: 1, username: 'alice' });
+		store.getLoginAttempt.mockReturnValue(null);
 		store.findByCredentials.mockReturnValue(null);
 		const plugin = createPlugin(store);
 		const cb = jest.fn();
 		await plugin.authenticate('alice', 'wrong', cb);
+		expect(store.setLoginAttempt).toHaveBeenCalledWith('alice', 1, null);
 		const [error, result] = cb.mock.calls[0];
 		expect(result).toBe(false);
 		expect(error).toBeInstanceOf(Error);
+	});
+
+	test('连续失败达到阈值后锁定账号（locked_until 被写入）', async () => {
+		const store = mockStore();
+		store.findByUsername.mockReturnValue({ id: 1, username: 'alice' });
+		store.getLoginAttempt.mockReturnValue({ username: 'alice', fails: 4, locked_until: null });
+		store.findByCredentials.mockReturnValue(null);
+		const plugin = createPlugin(store, buildConfig({ max_login_failures: 5, lockout_minutes: 15 }));
+		const cb = jest.fn();
+		await plugin.authenticate('alice', 'wrong', cb);
+		expect(store.setLoginAttempt).toHaveBeenCalledWith('alice', 0, expect.any(Number));
+		const [, lockedUntil] = store.setLoginAttempt.mock.calls[0].slice(1);
+		expect(lockedUntil).toBeGreaterThan(Date.now());
+	});
+
+	test('锁定期间即使口令正确也拒绝', async () => {
+		const store = mockStore();
+		store.findByUsername.mockReturnValue({ id: 1, username: 'alice' });
+		store.getLoginAttempt.mockReturnValue({ username: 'alice', fails: 0, locked_until: Date.now() + 60_000 });
+		const plugin = createPlugin(store);
+		const cb = jest.fn();
+		await plugin.authenticate('alice', 'pw', cb);
+		expect(store.findByCredentials).not.toHaveBeenCalled();
+		const [, result] = cb.mock.calls[0];
+		expect(result).toBe(false);
+	});
+
+	test('锁定过期后正确口令可登录并清零计数', async () => {
+		const store = mockStore();
+		store.findByUsername.mockReturnValue({ id: 1, username: 'alice' });
+		store.getLoginAttempt.mockReturnValue({ username: 'alice', fails: 0, locked_until: Date.now() - 1 });
+		store.findByCredentials.mockReturnValue({ id: 1, username: 'alice' });
+		store.groupsOf.mockReturnValue([]);
+		const plugin = createPlugin(store);
+		const cb = jest.fn();
+		await plugin.authenticate('alice', 'pw', cb);
+		expect(store.clearLoginAttempt).toHaveBeenCalledWith('alice');
+		expect(cb).toHaveBeenCalledWith(null, []);
+	});
+
+	test('认证成功后清除历史失败计数', async () => {
+		const store = mockStore();
+		store.findByUsername.mockReturnValue({ id: 1, username: 'alice' });
+		store.getLoginAttempt.mockReturnValue({ username: 'alice', fails: 2, locked_until: null });
+		store.findByCredentials.mockReturnValue({ id: 1, username: 'alice' });
+		store.groupsOf.mockReturnValue([]);
+		const plugin = createPlugin(store);
+		const cb = jest.fn();
+		await plugin.authenticate('alice', 'pw', cb);
+		expect(store.clearLoginAttempt).toHaveBeenCalledWith('alice');
+	});
+
+	test('账号不存在时不记录失败（避免锁定窗口探测用户名）', async () => {
+		const store = mockStore();
+		store.findByUsername.mockReturnValue(null);
+		const plugin = createPlugin(store);
+		const cb = jest.fn();
+		await plugin.authenticate('ghost', 'pw', cb);
+		expect(store.getLoginAttempt).not.toHaveBeenCalled();
+		expect(store.setLoginAttempt).not.toHaveBeenCalled();
+		expect(store.findByCredentials).not.toHaveBeenCalled();
+		const [, result] = cb.mock.calls[0];
+		expect(result).toBe(false);
+	});
+
+	test('max_login_failures=0 时关闭锁定', async () => {
+		const store = mockStore();
+		store.findByUsername.mockReturnValue({ id: 1, username: 'alice' });
+		store.getLoginAttempt.mockReturnValue(null);
+		store.findByCredentials.mockReturnValue(null);
+		const plugin = createPlugin(store, buildConfig({ max_login_failures: 0 }));
+		for (let i = 0; i < 9; i++) {
+			const cb = jest.fn();
+			await plugin.authenticate('alice', 'wrong', cb);
+		}
+		expect(store.setLoginAttempt).toHaveBeenCalledTimes(9);
+		expect(store.setLoginAttempt.mock.calls.every(([, , until]) => until === null)).toBe(true);
+	});
+
+	test('审计：认证成功/失败、授权拒绝、注册与改密均写入事件', async () => {
+		const store = mockStore();
+		store.findByUsername.mockReturnValue({ id: 1, username: 'alice' });
+		store.getLoginAttempt.mockReturnValue(null);
+		store.findByCredentials.mockReturnValue({ id: 1, username: 'alice' });
+		store.groupsOf.mockReturnValue([]);
+		const plugin = createPlugin(store);
+
+		await plugin.authenticate('alice', 'pw', jest.fn());
+		expect(store.recordAuditEvent).toHaveBeenLastCalledWith('auth.success', { username: 'alice' });
+
+		store.findByCredentials.mockReturnValue(null);
+		await plugin.authenticate('alice', 'bad', jest.fn());
+		expect(store.recordAuditEvent).toHaveBeenLastCalledWith('auth.failure', { username: 'alice', detail: { fails: 1 } });
+
+		store.isPackageGranted.mockReturnValue(false);
+		await plugin.allow_access({ name: 'alice' } as any, { name: 'pkg' }, jest.fn());
+		expect(store.recordAuditEvent).toHaveBeenLastCalledWith('access.denied', { username: 'alice', packageName: 'pkg' });
+
+		store.findByUsername.mockReturnValueOnce(null);
+		store.createUser.mockReturnValue({});
+		await plugin.adduser('bob', 'pw', jest.fn());
+		expect(store.recordAuditEvent).toHaveBeenLastCalledWith('user.created', { username: 'bob' });
+
+		store.findByCredentials.mockReturnValue({ id: 9, username: 'bob' });
+		await plugin.changePassword('bob', 'old', 'new', jest.fn());
+		expect(store.recordAuditEvent).toHaveBeenLastCalledWith('password.changed', { username: 'bob' });
+	});
+
+	test('审计开关关闭时不写入事件且不影响主流程', async () => {
+		const store = mockStore();
+		store.findByUsername.mockReturnValue({ id: 1, username: 'alice' });
+		store.getLoginAttempt.mockReturnValue(null);
+		store.findByCredentials.mockReturnValue({ id: 1, username: 'alice' });
+		store.groupsOf.mockReturnValue([]);
+		const plugin = createPlugin(store, buildConfig({ audit_enabled: false }));
+		const cb = jest.fn();
+		await plugin.authenticate('alice', 'pw', cb);
+		expect(cb).toHaveBeenCalledWith(null, []);
+		expect(store.recordAuditEvent).not.toHaveBeenCalled();
+	});
+
+	test('审计写库异常被吞掉，不影响主流程', async () => {
+		const store = mockStore();
+		store.findByUsername.mockReturnValue({ id: 1, username: 'alice' });
+		store.getLoginAttempt.mockReturnValue(null);
+		store.findByCredentials.mockReturnValue({ id: 1, username: 'alice' });
+		store.groupsOf.mockReturnValue([]);
+		store.recordAuditEvent.mockImplementation(() => {
+			throw new Error('disk full');
+		});
+		const plugin = createPlugin(store);
+		const cb = jest.fn();
+		await plugin.authenticate('alice', 'pw', cb);
+		expect(cb).toHaveBeenCalledWith(null, []);
+		expect(logger.error).toHaveBeenCalled();
 	});
 
 	test('adduser 已存在同名用户时失败且不写库', async () => {
@@ -275,6 +423,7 @@ describe('AuthSqlitePlugin', () => {
 
 	test('authenticate 数据层异常时回传统一错误文案', async () => {
 		const store = mockStore();
+		store.findByUsername.mockReturnValue({ id: 1, username: 'alice' });
 		store.findByCredentials.mockImplementation(() => {
 			throw new Error('connection lost');
 		});

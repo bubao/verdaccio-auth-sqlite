@@ -72,6 +72,24 @@ CREATE TABLE IF NOT EXISTS "packages_access" (
     CONSTRAINT "packages_access_user_id_fkey" FOREIGN KEY ("user_id") REFERENCES "users" ("id") ON DELETE RESTRICT ON UPDATE CASCADE
 );
 
+CREATE TABLE IF NOT EXISTS "login_attempts" (
+    "username" TEXT NOT NULL PRIMARY KEY,
+    "fails" INTEGER NOT NULL DEFAULT 0,
+    "locked_until" INTEGER,
+    "updated_at" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS "audit_events" (
+    "id" INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+    "event" TEXT NOT NULL,
+    "username" TEXT,
+    "package" TEXT,
+    "detail" TEXT,
+    "created_at" DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS "audit_events_created_at_key" ON "audit_events"("created_at");
+CREATE UNIQUE INDEX IF NOT EXISTS "groups_name_key" ON "groups"("name");
 CREATE UNIQUE INDEX IF NOT EXISTS "users_email_key" ON "users"("email");
 CREATE UNIQUE INDEX IF NOT EXISTS "users_username_key" ON "users"("username");
 CREATE UNIQUE INDEX IF NOT EXISTS "group_users_user_id_group_id_key" ON "group_users"("user_id", "group_id");

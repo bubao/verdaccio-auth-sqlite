@@ -19,7 +19,22 @@
  *   pnpm user:get <username> [--db ...]
  *   pnpm user:passwd <username> [--db ...] [--secret <salt>] [--password <pw>]
  *   pnpm user:set-role <username> <admin|user> [--db ...]
- *   pnpm user:remove <username> [--db ...] [--force]
+ *   pnpm user:remove <username> [--db ...] [--force] [--purge-tokens <storage-dir>]
+ *
+ * 分组与包授权（同样需 --as <admin>）：
+ *   pnpm group:add <name> [--owner <username>]
+ *   pnpm group:rename <old> <new>
+ *   pnpm group:remove <name> [--force]
+ *   pnpm group:list
+ *   pnpm group:members <name>
+ *   pnpm group:add-member <group> <username>
+ *   pnpm group:remove-member <group> <username>
+ *   pnpm grant <package> user:<name>|group:<name>
+ *   pnpm revoke <package> user:<name>|group:<name>
+ *   pnpm pkg:list [package]
+ *   pnpm audit:list [limit]
+ *   pnpm user:export [--out file]     导出全部账号（含口令哈希，JSON）
+ *   pnpm user:import <file|-> [--on-duplicate error|skip|overwrite]
  *
  * --secret 缺省时读取环境变量 AUTH_SQLITE_PASSWORD_SECRET；两者都没有则按
  * 插件约定明文存储（仅测试环境，会有警告）。
@@ -27,6 +42,8 @@
  * 与插件的关系：本工具是管理员通道，不受 auth.allow_registration（锁注册）
  * 开关影响——锁定远程注册后，账号仍由此处创建与维护。
  */
+import { access, readFile, rename, writeFile } from 'node:fs/promises';
+import { join, resolve } from 'node:path';
 import readline from 'node:readline/promises';
 
 // 直接使用 lib/ 编译产物（由 pnpm install / prepare 或 prepack 生成），
@@ -54,7 +71,29 @@ const HELP = `用法: user:<command> [选项]
   get <username>            查看用户详情与所属分组
   passwd <username>         重置用户口令（无需旧口令）
   set-role <user> <role>   授予/撤销管理员（admin | user）
-  remove <username>         删除用户（交互确认，或用 --force）
+  remove <username>         删除用户（交互确认，或用 --force；--purge-tokens <dir>
+                            同时清除 Verdaccio token 库中该用户的 token）
+
+分组:
+  group:add <name>          新建分组（--owner 指定拥有者，缺省为 --as 的管理员）
+  group:rename <old> <new>  重命名分组
+  group:remove <name>       删除分组及其成员/scope 关联（交互确认，或用 --force）
+  group:list                列出全部分组
+  group:members <name>      列出分组成员
+  group:add-member <g> <u>   添加分组成员
+  group:remove-member <g> <u> 移除分组成员
+
+包授权:
+  grant <pkg> user:<u>|group:<g>   授予用户/分组对某包的访问权（同时登记该包）
+  revoke <pkg> user:<u>|group:<g>  撤销授权
+  pkg:list [package]               查看包授权明细（可只看某个包）
+
+审计:
+  audit:list [limit]          查看最近的审计事件（默认 50 条，倒序）
+
+备份与迁移:
+  export [--out file]         导出全部账号为 JSON（含口令哈希，等同密码库，注意保管）
+  import <file|->             从 JSON 导入账号（--on-duplicate error|skip|overwrite）
 
 公共选项:
   --db <url>                SQLite 位置（默认 file:./data/verdaccio.db）
@@ -63,7 +102,10 @@ const HELP = `用法: user:<command> [选项]
   --secret <salt>           PBKDF2 盐值（默认取环境变量 AUTH_SQLITE_PASSWORD_SECRET）
   --password <pw>           非交互模式指定新口令（会留在 shell 历史，慎用）
   --role <admin|user>       add 时指定角色；缺省：首个用户 admin，其余 user
+  --owner <username>        group:add 时指定拥有者（缺省为 --as 的管理员）
   --force                   删除时跳过确认
+  --purge-tokens <dir>      remove 时清理该 storage 目录下 .token-db.json 中
+                             对应用户的 token（auth 库的 SQLite 不存 token）
   -h, --help                显示帮助
 
 示例:
@@ -71,6 +113,11 @@ const HELP = `用法: user:<command> [选项]
   pnpm user:list --as alice                 # 校验 alice 的管理员口令后列出
   pnpm user:set-role bob admin --as alice
   pnpm user:remove bob --force --as alice
+  pnpm group:add team-a --as alice          # 由 alice 拥有的分组
+  pnpm group:members team-a --as alice
+  pnpm grant my-pkg group:team-a --as alice
+  pnpm revoke my-pkg user:bob --as alice
+  pnpm pkg:list --as alice
 `;
 
 // kebab-case 选项名转 camelCase 键名（--admin-password -> adminPassword）
@@ -82,7 +129,7 @@ function parseArgs(argv) {
 	const options = { positional: [] };
 	for (let i = 0; i < argv.length; i++) {
 		const arg = argv[i];
-		if (['--db', '--secret', '--password', '--as', '--admin-password', '--role'].includes(arg)) {
+		if (['--db', '--secret', '--password', '--as', '--admin-password', '--role', '--owner', '--out', '--on-duplicate', '--purge-tokens'].includes(arg)) {
 			options[toCamel(arg.slice(2))] = argv[++i];
 		} else if (arg === '--force') {
 			options.force = true;
@@ -209,6 +256,78 @@ function assertRole(role) {
 	}
 }
 
+/** 解析授权目标 user:<name> | group:<name> */
+function parseGrantTarget(spec) {
+	const idx = spec.indexOf(':');
+	if (idx <= 0 || idx === spec.length - 1) {
+		throw new Error(`非法授权目标 "${spec}"（应为 user:<name> 或 group:<name>）`);
+	}
+	return { kind: spec.slice(0, idx), name: spec.slice(idx + 1) };
+}
+
+/** 异步判断路径是否存在 */
+async function pathExists(target) {
+	try {
+		await access(target);
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+/** 读取标准输入全部内容（import - 用） */
+async function readStdin() {
+	const chunks = [];
+	for await (const chunk of process.stdin) {
+		chunks.push(chunk);
+	}
+	return Buffer.concat(chunks).toString('utf8');
+}
+
+/**
+ * 清理某用户名下的本地 npm token 记录（Verdaccio 默认 local-storage-legacy
+ * 将 token 持久化在 <storage>/.token-db.json，结构为 { "<user>": [token...] }）。
+ *
+ * auth 插件的 SQLite 库中不含 token，删除账号后旧 token 仍留在该文件里；
+ * 本函数按用户名整条移除并原子写回，使删除账号同时完成 token 失效。
+ * @returns { found: boolean; removed: number }
+ */
+async function purgeUserTokens(storageDir, username) {
+	const file = join(resolve(storageDir), '.token-db.json');
+	if (!(await pathExists(file))) {
+		return { found: false, removed: 0 };
+	}
+	let db;
+	try {
+		db = JSON.parse(await readFile(file, 'utf8'));
+	} catch {
+		throw new Error(`无法解析 ${file}（不是合法 JSON）：已中止，未做修改以免破坏 Verdaccio token 库`);
+	}
+	if (db === null || typeof db !== 'object' || !Array.isArray(db[username])) {
+		return { found: false, removed: 0 };
+	}
+	const removed = db[username].length;
+	delete db[username];
+	// 原子写回：临时文件 + rename，避免进程中断留下半个文件
+	const tmp = `${file}.tmp-${process.pid}`;
+	await writeFile(tmp, JSON.stringify(db, null, 2));
+	await rename(tmp, file);
+	return { found: true, removed };
+}
+
+/** 解析 group:add 的拥有者：--owner 优先，否则为 --as 的管理员 */
+function resolveGroupOwner(store, options) {
+	const ownerName = options.owner ?? options.as;
+	if (!ownerName) {
+		throw new Error('请通过 --owner 指定分组拥有者，或以 --as <admin> 执行（默认由其拥有）');
+	}
+	const owner = store.findByUsername(ownerName);
+	if (!owner) {
+		throw new Error(`拥有者 ${ownerName} 不存在`);
+	}
+	return owner;
+}
+
 const commands = {
 	async add(options, args, store) {
 		const username = args[0];
@@ -312,7 +431,228 @@ const commands = {
 			}
 		}
 		store.deleteUserCascade(user.id);
+		if (options.purgeTokens) {
+			const result = await purgeUserTokens(options.purgeTokens, username);
+			if (result.found) {
+				process.stdout.write(`已清除 ${username} 在 Verdaccio token 库中的 ${result.removed} 个 token\n`);
+			} else {
+				process.stdout.write(`未发现 ${username} 的 token 记录（.token-db.json 不存在或无该用户）\n`);
+			}
+		}
 		process.stdout.write(`用户 ${username} 已删除\n`);
+	},
+
+	async 'group:add'(options, args, store) {
+		const name = args[0];
+		if (!name) throw new Error('缺少分组名');
+		if (store.findGroupByName(name)) {
+			throw new Error(`分组 ${name} 已存在`);
+		}
+		const owner = resolveGroupOwner(store, options);
+		store.createGroup(name, owner.id);
+		process.stdout.write(`分组 ${name} 创建成功（owner=${owner.username}）\n`);
+	},
+
+	async 'group:rename'(options, args, store) {
+		const [oldName, newName] = args;
+		if (!oldName || !newName) throw new Error('用法: group:rename <old> <new>');
+		const group = store.findGroupByName(oldName);
+		if (!group) throw new Error(`分组 ${oldName} 不存在`);
+		if (oldName !== newName && store.findGroupByName(newName)) {
+			throw new Error(`分组名 ${newName} 已被占用`);
+		}
+		store.renameGroup(group.id, newName);
+		process.stdout.write(`分组 ${oldName} 已重命名为 ${newName}\n`);
+	},
+
+	async 'group:remove'(options, args, store) {
+		const name = args[0];
+		if (!name) throw new Error('缺少分组名');
+		const group = store.findGroupByName(name);
+		if (!group) throw new Error(`分组 ${name} 不存在`);
+		if (!options.force) {
+			const ok = await confirm(`确认删除分组 ${name} 及其成员与授权关联？(y/N) `);
+			if (!ok) {
+				process.stdout.write('已取消\n');
+				return;
+			}
+		}
+		store.deleteGroupCascade(group.id);
+		process.stdout.write(`分组 ${name} 已删除\n`);
+	},
+
+	async 'group:list'(options, args, store) {
+		const groups = store.listGroups();
+		if (groups.length === 0) {
+			process.stdout.write('（暂无分组）\n');
+			return;
+		}
+		const nameOf = new Map(store.listUsers().map(row => [row.id, row.username]));
+		process.stdout.write(['id', 'name', 'owner', 'members'].join('\t') + '\n');
+		for (const group of groups) {
+			process.stdout.write(
+				`${group.id}\t${group.name}\t${nameOf.get(group.owner_id) ?? group.owner_id}\t${store.groupMembers(group.id).length}\n`,
+			);
+		}
+	},
+
+	async 'group:members'(options, args, store) {
+		const name = args[0];
+		if (!name) throw new Error('缺少分组名');
+		const group = store.findGroupByName(name);
+		if (!group) throw new Error(`分组 ${name} 不存在`);
+		const members = store.groupMembers(group.id);
+		process.stdout.write(members.length > 0 ? `${members.join('\n')}\n` : '（暂无成员）\n');
+	},
+
+	async 'group:add-member'(options, args, store) {
+		const [groupName, username] = args;
+		if (!groupName || !username) throw new Error('用法: group:add-member <group> <username>');
+		const group = store.findGroupByName(groupName);
+		if (!group) throw new Error(`分组 ${groupName} 不存在`);
+		const user = store.findByUsername(username);
+		if (!user) throw new Error(`用户 ${username} 不存在`);
+		store.addGroupMember(group.id, user.id);
+		process.stdout.write(`已将 ${username} 加入分组 ${groupName}\n`);
+	},
+
+	async 'group:remove-member'(options, args, store) {
+		const [groupName, username] = args;
+		if (!groupName || !username) throw new Error('用法: group:remove-member <group> <username>');
+		const group = store.findGroupByName(groupName);
+		if (!group) throw new Error(`分组 ${groupName} 不存在`);
+		const user = store.findByUsername(username);
+		if (!user) throw new Error(`用户 ${username} 不存在`);
+		store.removeGroupMember(group.id, user.id);
+		process.stdout.write(`已将 ${username} 移出分组 ${groupName}\n`);
+	},
+
+	async grant(options, args, store) {
+		const [pkgName, targetSpec] = args;
+		if (!pkgName || !targetSpec) throw new Error('用法: grant <package> user:<name>|group:<name>');
+		const target = parseGrantTarget(targetSpec);
+		const pkgId = store.registerPackage(pkgName);
+		if (target.kind === 'user') {
+			const user = store.findByUsername(target.name);
+			if (!user) throw new Error(`用户 ${target.name} 不存在`);
+			store.grantPackageToUser(pkgId, user.id);
+		} else if (target.kind === 'group') {
+			const group = store.findGroupByName(target.name);
+			if (!group) throw new Error(`分组 ${target.name} 不存在`);
+			store.grantPackageToGroup(pkgId, group.id);
+		} else {
+			throw new Error(`未知授权目标类型 "${target.kind}"（应为 user 或 group）`);
+		}
+		process.stdout.write(`已授予 ${pkgName} -> ${target.kind}:${target.name}\n`);
+	},
+
+	async revoke(options, args, store) {
+		const [pkgName, targetSpec] = args;
+		if (!pkgName || !targetSpec) throw new Error('用法: revoke <package> user:<name>|group:<name>');
+		const target = parseGrantTarget(targetSpec);
+		const pkg = store.findPackageByName(pkgName);
+		if (!pkg) throw new Error(`包 ${pkgName} 尚未登记（无授权记录）`);
+		if (target.kind === 'user') {
+			const user = store.findByUsername(target.name);
+			if (!user) throw new Error(`用户 ${target.name} 不存在`);
+			store.revokePackageFromUser(pkg.id, user.id);
+		} else if (target.kind === 'group') {
+			const group = store.findGroupByName(target.name);
+			if (!group) throw new Error(`分组 ${target.name} 不存在`);
+			store.revokePackageFromGroup(pkg.id, group.id);
+		} else {
+			throw new Error(`未知授权目标类型 "${target.kind}"（应为 user 或 group）`);
+		}
+		process.stdout.write(`已撤销 ${pkgName} -> ${target.kind}:${target.name}\n`);
+	},
+
+	async export(options, args, store) {
+		const rows = store.listUserRecords().map(row => ({ username: row.username, password: row.password, role: row.role }));
+		const json = `${JSON.stringify(rows, null, 2)}\n`;
+		if (options.out) {
+			await writeFile(resolve(options.out), json);
+			process.stderr.write(`已导出 ${rows.length} 个账号到 ${options.out}（含口令哈希，请按密码库级别保管）\n`);
+			return;
+		}
+		process.stdout.write(json);
+	},
+
+	async import(options, args, store) {
+		const source = args[0];
+		if (!source) throw new Error('用法: import <file|->（- 表示从标准输入读取）');
+		let text;
+		try {
+			text = source === '-' ? await readStdin() : await readFile(source, 'utf8');
+		} catch {
+			throw new Error(`无法读取文件: ${source}`);
+		}
+		let data;
+		try {
+			data = JSON.parse(text);
+		} catch {
+			throw new Error('JSON 解析失败');
+		}
+		if (!Array.isArray(data)) {
+			throw new Error('导入内容必须是用户对象数组');
+		}
+		const mode = options.onDuplicate ?? 'error';
+		if (!['error', 'skip', 'overwrite'].includes(mode)) {
+			throw new Error(`非法 --on-duplicate 值: ${mode}（应为 error / skip / overwrite）`);
+		}
+		let created = 0;
+		let skipped = 0;
+		let updated = 0;
+		for (const item of data) {
+			if (!item || typeof item.username !== 'string' || typeof item.password !== 'string') {
+				throw new Error('每条记录必须包含字符串字段 username 与 password');
+			}
+			const role = item.role ?? 'user';
+			assertRole(role);
+			const existing = store.findByUsername(item.username);
+			if (!existing) {
+				store.createUser({ username: item.username, password: item.password, role });
+				created++;
+			} else if (mode === 'skip') {
+				skipped++;
+			} else if (mode === 'overwrite') {
+				store.updatePassword(existing.id, item.password);
+				if (existing.role !== role) {
+					store.updateRole(existing.id, role);
+				}
+				updated++;
+			} else {
+				throw new Error(`用户 ${item.username} 已存在（可用 --on-duplicate overwrite 覆盖或 skip 跳过）`);
+			}
+		}
+		process.stdout.write(`导入完成：新增 ${created}，更新 ${updated}，跳过 ${skipped}\n`);
+	},
+
+	async 'audit:list'(options, args, store) {
+		const limit = args[0] === undefined ? 50 : Number(args[0]);
+		if (!Number.isInteger(limit) || limit <= 0) throw new Error('limit 必须是正整数');
+		const rows = store.listAuditEvents(limit);
+		if (rows.length === 0) {
+			process.stdout.write('（暂无审计事件）\n');
+			return;
+		}
+		process.stdout.write(['id', 'event', 'username', 'package', 'detail', 'created_at'].join('\t') + '\n');
+		for (const row of rows) {
+			process.stdout.write(
+				`${row.id}\t${row.event}\t${row.username ?? ''}\t${row.package ?? ''}\t${row.detail ?? ''}\t${row.created_at}\n`,
+			);
+		}
+	},
+
+	async 'pkg:list'(options, args, store) {
+		const rows = store.listPackageGrants(args[0]);
+		if (rows.length === 0) {
+			process.stdout.write(args[0] ? `（${args[0]} 暂无授权记录）\n` : '（暂无包授权记录）\n');
+			return;
+		}
+		process.stdout.write(['package', 'user', 'group'].join('\t') + '\n');
+		for (const row of rows) {
+			process.stdout.write(`${row.package}\t${row.username ?? ''}\t${row.group ?? ''}\n`);
+		}
 	},
 };
 

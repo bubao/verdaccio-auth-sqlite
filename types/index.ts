@@ -19,6 +19,12 @@ export interface AuthSqliteConfig {
 	password_secret?: string;
 	/** 是否允许远程自助注册（npm adduser）；默认 true。设为 false 即锁定注册 */
 	allow_registration?: boolean;
+	/** 同一账号连续认证失败达到该次数后临时锁定；默认 5，设为 0 关闭防爆破 */
+	max_login_failures?: number;
+	/** 触发锁定后的封禁时长（分钟）；默认 15 */
+	lockout_minutes?: number;
+	/** 是否记录审计事件（认证成败、注册、改密、授权拒绝等）到 audit_events 表；默认 true */
+	audit_enabled?: boolean;
 }
 
 export type CustomConfig = Omit<Config, 'auth'> & {

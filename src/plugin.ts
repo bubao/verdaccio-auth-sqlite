@@ -41,6 +41,12 @@ export default class AuthSqlitePlugin implements IPluginAuth<CustomConfig> {
 	private password_secret: string;
 	/** 是否允许远程自助注册（npm adduser），默认 true */
 	private allow_registration: boolean;
+	/** 连续认证失败达到该次数后临时锁定；0 表示关闭 */
+	private max_login_failures: number;
+	/** 锁定时长（分钟） */
+	private lockout_minutes: number;
+	/** 是否写入审计事件（audit_events 表） */
+	private audit_enabled: boolean;
 
 	/**
 	 * 解析插件配置并打开数据库（必要时自动建表）。
@@ -53,6 +59,9 @@ export default class AuthSqlitePlugin implements IPluginAuth<CustomConfig> {
 		const authConfig = this.resolveConfig(config);
 		this.password_secret = authConfig.password_secret ?? '';
 		this.allow_registration = authConfig.allow_registration ?? true;
+		this.max_login_failures = authConfig.max_login_failures ?? 5;
+		this.lockout_minutes = authConfig.lockout_minutes ?? 15;
+		this.audit_enabled = authConfig.audit_enabled ?? true;
 		this.store = new SqliteStore(authConfig.url);
 	}
 
@@ -68,6 +77,25 @@ export default class AuthSqlitePlugin implements IPluginAuth<CustomConfig> {
 			throw new Error(`[${PLUGIN_KEY}] missing required config "auth.${PLUGIN_KEY}.url"`);
 		}
 		return authConfig;
+	}
+
+	/**
+	 * 写审计事件（开关关闭或写库失败均不影响主流程）。
+	 * @param event 事件名
+	 * @param fields 用户名、包名与附加详情
+	 */
+	private safeAudit(
+		event: string,
+		fields: { username?: string; packageName?: string; detail?: Record<string, unknown> },
+	): void {
+		if (!this.audit_enabled) {
+			return;
+		}
+		try {
+			this.store.recordAuditEvent(event, fields);
+		} catch (error) {
+			this.logger.error({ error, event }, `[${PLUGIN_KEY}] failed to write audit event ${event}`);
+		}
 	}
 
 	/**
@@ -133,6 +161,7 @@ export default class AuthSqlitePlugin implements IPluginAuth<CustomConfig> {
 				{ username: user.name, pkg: pkg?.name },
 				`[${PLUGIN_KEY}] @{username} is not allowed to access @{pkg}`,
 			);
+			this.safeAudit('access.denied', { username: user.name, packageName: pkg?.name ?? '' });
 			cb(getInternalError('error, try again'), false);
 		} catch (error) {
 			this.logger.error(
@@ -151,12 +180,41 @@ export default class AuthSqlitePlugin implements IPluginAuth<CustomConfig> {
 	 */
 	public async authenticate(username: string, password: string, cb: AuthCallback): Promise<void> {
 		try {
-			const user = this.findUser(username, password);
-			if (!user) {
-				this.logger.debug({ username }, `[${PLUGIN_KEY}] @{username} not found or bad password`);
+			// 仅对存在的账号计数，避免攻击者利用锁定窗口探测用户名是否存在
+			const record = this.store.findByUsername(username);
+			if (!record) {
+				this.logger.debug({ username }, `[${PLUGIN_KEY}] @{username} not found`);
 				cb(getInternalError('error, try again'), false);
 				return;
 			}
+			const attempt = this.store.getLoginAttempt(username);
+			if (attempt?.locked_until && attempt.locked_until > Date.now()) {
+				this.logger.warn({ username }, `[${PLUGIN_KEY}] @{username} is temporarily locked`);
+				this.safeAudit('auth.locked', { username });
+				cb(getInternalError('error, try again'), false);
+				return;
+			}
+			const user = this.findUser(username, password);
+			if (!user) {
+				const fails = (attempt?.fails ?? 0) + 1;
+				if (this.max_login_failures > 0 && fails >= this.max_login_failures) {
+					this.store.setLoginAttempt(username, 0, Date.now() + this.lockout_minutes * 60_000);
+					this.logger.warn(
+						{ username, fails },
+						`[${PLUGIN_KEY}] @{username} locked for ${this.lockout_minutes} minutes after ${fails} failures`,
+					);
+				} else {
+					this.store.setLoginAttempt(username, fails, null);
+				}
+				this.logger.debug({ username }, `[${PLUGIN_KEY}] @{username} bad password`);
+				this.safeAudit('auth.failure', { username, detail: { fails } });
+				cb(getInternalError('error, try again'), false);
+				return;
+			}
+			if (attempt && (attempt.fails > 0 || attempt.locked_until !== null)) {
+				this.store.clearLoginAttempt(username);
+			}
+			this.safeAudit('auth.success', { username });
 			cb(null, this.store.groupsOf(user.id));
 		} catch (error) {
 			this.logger.error({ error, username }, `[${PLUGIN_KEY}] authentication failed for @{username}`);
@@ -190,6 +248,7 @@ export default class AuthSqlitePlugin implements IPluginAuth<CustomConfig> {
 				role: 'user',
 			});
 			this.logger.info({ username: user }, `[${PLUGIN_KEY}] user @{username} created`);
+			this.safeAudit('user.created', { username: user });
 			succeed(cb);
 		} catch (error) {
 			this.logger.error({ error, username: user }, `[${PLUGIN_KEY}] failed to create user @{username}`);
@@ -213,6 +272,7 @@ export default class AuthSqlitePlugin implements IPluginAuth<CustomConfig> {
 				return;
 			}
 			this.store.updatePassword(record.id, hashPassword(newPassword, this.password_secret));
+			this.safeAudit('password.changed', { username: user });
 			succeed(cb);
 		} catch (error) {
 			this.logger.error({ error, username: user }, `[${PLUGIN_KEY}] failed to change password for @{username}`);

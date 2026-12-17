@@ -5,6 +5,9 @@
 | 文件 | 用途 |
 | --- | --- |
 | `config.yaml` | Verdaccio 完整配置示例（含 `auth.auth-sqlite` 段） |
+| `config.docker.yaml` | Docker Compose 专用配置（storage/SQLite 均在 `/verdaccio/storage`） |
+| `Dockerfile` | 基于 `verdaccio/verdaccio:6` 并全局安装本插件 |
+| `docker-compose.yml` | 一键启动模板（端口 4873 + named volume 持久化） |
 | `verdaccio.service` | systemd 单元示例，开机自启 + 崩溃重启 |
 
 ## 快速上手（源码部署）
@@ -33,6 +36,20 @@ sudo cp examples/verdaccio.service /etc/systemd/system/
 sudo systemctl daemon-reload
 sudo systemctl enable --now verdaccio
 ```
+
+## 快速上手（Docker Compose）
+
+```bash
+cd examples
+docker compose up -d --build     # 首次构建镜像并启动
+# 打开 http://localhost:4873；账号需由管理命令创建（见 doc/deployment.md §6）
+docker compose logs -f verdaccio
+```
+
+首次启动自动建表；SQLite 库位于 `verdaccio-storage` 卷内的
+`/verdaccio/storage/verdaccio.db`。修改 `password_secret` 请先编辑
+`config.docker.yaml`。发布前请确认镜像内插件已更新到最新版本
+（重新 `docker compose build --no-cache`）。
 
 ## 注意事项
 

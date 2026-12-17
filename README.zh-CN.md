@@ -32,6 +32,11 @@ auth:
   实验环境使用。
 - `allow_registration`：设为 `false` 可**锁定注册**——远程 `npm adduser` 会被
   拒绝，账号只能由管理员通过 `pnpm user:add` 创建。默认 `true`。
+- `max_login_failures` / `lockout_minutes`：登录防爆破。同一账号连续认证失败
+  达到 `max_login_failures`（默认 5）后锁定 `lockout_minutes`（默认 15）分钟；
+  仅对存在的账号计数，设 `max_login_failures: 0` 关闭。
+- `audit_enabled`：是否把认证成败、注册、改密、授权拒绝等事件写入
+  `audit_events` 表（`pnpm audit:list` 查询）；默认 `true`。
 
 插件启动即打开数据库并执行幂等 DDL（`CREATE ... IF NOT EXISTS`），空文件自动
 就绪——没有 `DATABASE_URL`、`.env`、代码生成或迁移步骤。同一段 DDL 也提供在
@@ -56,6 +61,8 @@ auth:
 | `group_scopes` / `group_scopes_users` | 分组维度的 scope 权限 |
 | `packages` | 包登记（`name` + `scope` 唯一） |
 | `packages_access` | 授权记录：每个「包/用户」或「包/分组」各一条 |
+| `login_attempts` | 登录失败计数与锁定截止时间（防爆破，见 `doc/security.md` §9） |
+| `audit_events` | 审计事件流（认证成败、注册、改密、授权拒绝等） |
 
 ## 项目结构
 
@@ -82,6 +89,19 @@ scripts/
 - `adduser` 拒绝重复的用户名，且注册的账号一律为普通用户 `user`（最小权限）。
 - `changePassword` 先校验旧口令，再写入新口令。
 
+## 修改口令
+
+npm CLI 没有远程改密命令（协议层面不存在），口令变更只有两个入口：
+
+- **Web UI**：登录 Verdaccio 页面后在账号设置中修改，走插件的 `changePassword`；
+- **管理员重置**：`pnpm user:passwd <username> --as <admin>` 直接写入新口令哈希
+  （无需旧口令）。
+
+删除账号默认不会清除 Verdaccio 已签发的 npm token（token 存在
+`<storage>/.token-db.json`，不在本插件库中）；如需一并失效，用
+`pnpm user:remove <username> --purge-tokens <storage-dir>`，详见
+[doc/security.md](doc/security.md) §8。
+
 ## 账号管理
 
 本地管理命令（随源码仓库分发，不在 npm 包内），以库内 `admin` 角色鉴权：
@@ -92,7 +112,15 @@ pnpm user:add alice            # 空库首个用户自动成为 admin
 pnpm user:list --as alice      # 校验 alice 的口令后列出全部用户
 ```
 
-完整命令矩阵见 [doc/deployment.md](doc/deployment.md) 第 7 节。
+完整命令矩阵见 [doc/deployment.md](doc/deployment.md) 第 6 节。除用户管理外，还覆盖
+**分组**（`group:add / rename / remove / list / members / add-member / remove-member`）、
+**包授权**（`grant / revoke / pkg:list`）、**审计**（`audit:list`）与
+**备份迁移**（`user:export / user:import`，导出含口令哈希请妥善保管）。
+
+## Docker Compose
+
+`examples/` 提供一键模板：`docker compose up -d --build` 即可启动（端口 4873，
+SQLite 随 named volume 持久化），详见 [examples/README.md](examples/README.md)。
 
 ## 开发
 

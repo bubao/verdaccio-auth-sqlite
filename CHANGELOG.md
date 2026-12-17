@@ -4,6 +4,44 @@
 
 ## [Unreleased]
 
+## [0.0.2] - 2026-12-18
+
+安全与工程化增强（登录防爆破、审计、分组授权 CLI、导入导出、token 清理、
+WAL、CI、Docker Compose 等）全部落地，测试共 **94 个用例**，`src/` 覆盖率
+保持 100%（新增 jest `coverageThreshold` 卡口）。
+
+### 新增
+
+- **登录防爆破**：`login_attempts` 表持久化失败计数与锁定截止时间；配置
+  `max_login_failures`（默认 5，设 0 关闭）/ `lockout_minutes`（默认 15）。
+  仅对存在的账号计数，认证成功自动清零，统一错误文案不泄露锁定状态。
+- **审计事件表 `audit_events`**：记录认证成败、锁定、注册、改密、授权拒绝；
+  配置 `audit_enabled`（默认开，写库失败不影响主流程）；CLI `audit:list`。
+- **分组与包授权 CLI**（9 个命令）：`group:add / rename / remove / list /
+  members / add-member / remove-member`、`grant <pkg> user:<u>|group:<g>`、
+  `revoke ...`、`pkg:list [package]`。删除分组显式清理其授权行，
+  避免外键 SET NULL 静默转为拥有者直授；补齐 `groups.name` 唯一索引。
+- **用户导入/导出**：`user:export [--out file]` 导出含哈希的 JSON；
+  `user:import <file|-> [--on-duplicate error|skip|overwrite]` 校验格式并汇总结果。
+- **删除账号时清理 token**：npm token 由 Verdaccio 存储在
+  `<storage>/.token-db.json`（不在插件 SQLite 内），新增
+  `pnpm user:remove <username> --purge-tokens <storage-dir>` 原子移除该用户的
+  token 记录；无记录时安全提示、非 JSON 文件拒绝写入以免破坏。
+- **Docker Compose 一键模板**：`examples/Dockerfile`、`docker-compose.yml`、
+  `config.docker.yaml`（端口 4873，SQLite 随 named volume 持久化）。
+- **GitHub Actions CI**：Node 20/22/24 矩阵执行 lint + 覆盖率 + build。
+- **上游同步脚本基础版** `scripts/sync-upstream.mjs`：只读对比本地 registry
+  与上游版本差（absent-local / behind / ahead），支持 `--json`、`--fail-on-diff`。
+
+### 变更
+
+- SQLite 连接启用 **WAL + `busy_timeout=5000`**，并发读写更平滑。
+- 包入口新增 `exports` 字段（types/require/import），ESM 侧经 Node 互操作直接可用。
+- `prepublishOnly` 串起 lint + 覆盖率 + build + `npm pack --dry-run` 发布前检查。
+- `doc/security.md` 补充 npm token 生命周期（§8）与登录防爆破（§9）；
+  两个语言 README、配置参考与部署文档同步更新。
+- 管理命令全面采用异步 fs API（`node:fs/promises`），运行期不再阻塞事件循环。
+
 ## [0.0.1] - 2026-12-18
 
 首次正式发布。

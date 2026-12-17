@@ -16,6 +16,9 @@ auth:
 | `url` | 是 | string | 数据库地址的唯一来源。允许 `file:` 前缀（运行时自动剥离，也可省略）。相对路径以 Verdaccio 进程 cwd 为基准；建议生产用绝对路径。为空或缺失时插件构造即抛错。 |
 | `password_secret` | 否 | string | PBKDF2 盐值。留空则明文存储口令（仅限测试环境）。缺省视为 `''`。 |
 | `allow_registration` | 否 | boolean | 是否允许远程自助注册（`npm adduser`）。设为 `false` 即锁定注册，此后账号仅能由管理员在本地经 `pnpm user:add` 创建；默认 `true`。 |
+| `max_login_failures` | 否 | number | 登录防爆破阈值：同一账号连续认证失败达到该次数后临时锁定。默认 `5`，设为 `0` 关闭。 |
+| `lockout_minutes` | 否 | number | 触发锁定后的封禁时长（分钟）。默认 `15`。 |
+| `audit_enabled` | 否 | boolean | 是否将认证成败、注册、改密、授权拒绝等事件写入 `audit_events` 表；默认 `true`，写库失败不影响主流程。 |
 
 配置缺失时的行为：构造函数抛出
 `[auth-sqlite] missing required config "auth.auth-sqlite.url"`。
@@ -52,7 +55,10 @@ Verdaccio 的认证/授权接口采用 node 风格回调，本插件的回传约
 
 | 日志消息（节选） | 级别 | 触发条件 |
 | --- | --- | --- |
-| `@{username} not found or bad password` | debug | 认证未命中 |
+| `@{username} not found` | debug | 认证时账号不存在（不计入失败） |
+| `@{username} bad password` | debug | 账号存在但口令不符（累计失败计数） |
+| `@{username} is temporarily locked` | warn | 账号处于锁定窗口内 |
+| `@{username} locked for N minutes after N failures` | warn | 失败达到阈值，写入锁定截止时间 |
 | `authentication failed for @{username}` | error | 认证过程异常 |
 | `anonymous access denied for @{pkg}` | warn | 匿名访问被拒 |
 | `@{username} is not allowed to access @{pkg}` | warn | 授权未命中 |
@@ -82,7 +88,7 @@ import type { AuthPluginPackage } from 'verdaccio-auth-sqlite';
 
 自定义配置类型位于仓库根 `types/index.ts`：
 
-- `AuthSqliteConfig`：`{ url: string; password_secret?: string; allow_registration?: boolean }`
+- `AuthSqliteConfig`：`{ url: string; password_secret?: string; allow_registration?: boolean; max_login_failures?: number; lockout_minutes?: number }`
 - `CustomConfig`：在 Verdaccio `Config` 基础上声明 `auth['auth-sqlite']`
 
 ## 6. 数据模型

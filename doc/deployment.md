@@ -112,7 +112,7 @@ sqlite3 /var/lib/verdaccio/data/verdaccio.db < scripts/init.sql
   | `pnpm user:get <username>` | 查看用户详情与所属分组 |
   | `pnpm user:passwd <username>` | 重置口令（管理员操作，无需旧口令） |
   | `pnpm user:set-role <username> <admin\|user>` | 授予/撤销管理员 |
-  | `pnpm user:remove <username> [--force]` | 删除用户及其授权记录（默认交互确认） |
+  | `pnpm user:remove <username> [--force] [--purge-tokens <dir>]` | 删除用户及其授权记录（默认交互确认）；`--purge-tokens` 同步清除 `<dir>/.token-db.json` 中该用户的 token |
 
   ```bash
   export AUTH_SQLITE_PASSWORD_SECRET=$(openssl rand -hex 32)   # 盐值走环境变量
@@ -123,6 +123,10 @@ sqlite3 /var/lib/verdaccio/data/verdaccio.db < scripts/init.sql
   说明：口令交互输入时不回显且需两次确认，避免留在 shell 历史；删除用户前
   会清理其 `packages_access` / `group_users` / `group_scopes_users` 关联，
   若该用户仍是某些分组的拥有者则拒绝删除（需先移交或删除分组）。
+  npm token 由 Verdaccio 存储在 `<storage>/.token-db.json`（不在本插件库中），
+  删除账号后旧 token 仍可通过验签；如需一并失效，追加
+  `--purge-tokens <storage-dir>` 直接清除该用户的 token 记录（见
+  `doc/security.md` §8）。
 
   权限模型（基于库内 `users.role`）：
 
@@ -145,23 +149,34 @@ sqlite3 /var/lib/verdaccio/data/verdaccio.db < scripts/init.sql
 - **备选：`npm adduser`**：同样能触发插件的 `adduser` 回调完成注册，但它依赖
   npm 客户端的交互式行为、不同 npm 版本提示不一致，且不适合批量/自动化初始化，
   因此只作为没有源码仓库时的兜底手段。
-- **分组与授权**：用 SQL 维护。授权规则是「未登记到 `packages` 表的包对所有
-  认证用户开放；一旦登记且有 `packages_access` 记录，则需要用户直授或所属
-  分组命中」。示例：
+- **分组与授权**：同样由管理命令维护（无需手写 SQL）：
 
-```sql
--- 创建分组（owner_id 必须是已有用户）
-INSERT INTO groups (name, owner_id) VALUES ('team-a', 1);
+  | 命令 | 作用 |
+  | --- | --- |
+  | `pnpm group:add <name> [--owner <username>]` | 新建分组（缺省由 `--as` 的管理员拥有） |
+  | `pnpm group:rename <old> <new>` | 重命名分组 |
+  | `pnpm group:remove <name> [--force]` | 删除分组及其成员、授权关联 |
+  | `pnpm group:list` | 列出全部分组 |
+  | `pnpm group:members <name>` | 列出分组成员 |
+  | `pnpm group:add-member <group> <username>` / `group:remove-member ...` | 增删分组成员 |
+  | `pnpm grant <pkg> user:<u>\|group:<g>` | 授予用户/分组对某包的访问权（同时登记该包） |
+  | `pnpm revoke <pkg> user:<u>\|group:<g>` | 撤销授权 |
+  | `pnpm pkg:list [package]` | 查看包授权明细 |
 
--- 把用户加入分组
-INSERT INTO group_users (user_id, group_id) VALUES (1, 1);
+  ```bash
+  pnpm group:add team-a --db file:./data/verdaccio.db --as alice
+  pnpm group:add-member team-a bob --db file:./data/verdaccio.db --as alice
+  pnpm grant internal-pkg group:team-a --db file:./data/verdaccio.db --as alice
+  pnpm pkg:list --db file:./data/verdaccio.db --as alice
+  ```
 
--- 登记一个需要管控的包
-INSERT INTO packages (name, scope) VALUES ('internal-pkg', NULL);
+  授权规则：「未登记到 `packages` 表的包对所有已认证用户开放；一旦登记且有
+  `packages_access` 记录，则需要用户直授或所属分组命中」。删除分组会同时删除
+  以该组名义的授权行（不会转成组拥有者的直授）。
 
--- 授予分组对该包的访问
-INSERT INTO packages_access (package_id, group_id) VALUES (1, 1);
-```
+- **审计日志**：`audit_events` 表记录认证成败、注册、改密、授权拒绝等事件，
+  可用 `pnpm audit:list [limit] --as <admin>` 查询（见 config 的
+  `audit_enabled`，默认开启）。
 
 ## 7. 备份
 

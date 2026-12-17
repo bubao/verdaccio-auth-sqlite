@@ -37,6 +37,14 @@ auth:
 - `allow_registration`: set to `false` to lock registration — remote
   `npm adduser` requests are rejected and accounts can only be created by the
   administrator via `pnpm user:add`. Default: `true`.
+- `max_login_failures` / `lockout_minutes`: brute-force protection. After
+  `max_login_failures` (default 5) consecutive authentication failures an
+  account is locked for `lockout_minutes` (default 15). Only existing accounts
+  are counted; set `max_login_failures: 0` to disable.
+- `audit_enabled`: record authentication outcomes, registrations, password
+  changes and denied access into the `audit_events` table (query via
+  `pnpm audit:list`). Default: `true`; audit write failures never affect the
+  main flow.
 
 The database opens on plugin startup and applies an idempotent DDL
 (`CREATE ... IF NOT EXISTS`), so an empty file becomes ready automatically —
@@ -63,6 +71,8 @@ see [doc/deployment.md](doc/deployment.md).
 | `group_scopes` / `group_scopes_users` | per-group scope permissions |
 | `packages` | per-package registration (`name` + `scope` unique) |
 | `packages_access` | grants: one row per package/user or package/group |
+| `login_attempts` | failure counters and lock deadlines (anti brute-force, see `doc/security.md` §9) |
+| `audit_events` | audit trail (auth outcomes, registrations, password changes, denials) |
 
 ## Project structure
 
@@ -91,6 +101,21 @@ scripts/
   accounts (least privilege).
 - `changePassword` verifies the old password before storing the new one.
 
+## Changing passwords
+
+The npm CLI has no remote password-change command (it does not exist at the
+protocol level), so there are exactly two ways to change a password:
+
+- **Web UI**: log in to the Verdaccio web interface and change it in the account
+  settings — this goes through the plugin's `changePassword` callback;
+- **Admin reset**: `pnpm user:passwd <username> --as <admin>` writes a new
+  password hash directly (no old password required).
+
+Removing an account does not by default purge its already-issued npm tokens
+(they live in `<storage>/.token-db.json`, outside this plugin's database). Use
+`pnpm user:remove <username> --purge-tokens <storage-dir>` to revoke them with
+the account; see [doc/security.md](doc/security.md) §8.
+
 ## Account management
 
 Local CLI (shipped with the source repository, not the npm package), authorized
@@ -102,7 +127,17 @@ pnpm user:add alice            # first user in an empty DB becomes admin
 pnpm user:list --as alice      # verifies alice's credentials, then lists
 ```
 
-See [doc/deployment.md](doc/deployment.md) §7 for the full command matrix.
+See [doc/deployment.md](doc/deployment.md) §6 for the full command matrix. Beyond user
+management it covers **groups** (`group:add / rename / remove / list / members /
+add-member / remove-member`), **package grants** (`grant / revoke / pkg:list`),
+**audit** (`audit:list`) and **backup/migration** (`user:export / user:import` —
+the export contains password hashes, guard it accordingly).
+
+## Docker Compose
+
+A one-command template lives in `examples/`: `docker compose up -d --build`
+(port 4873, SQLite persisted in a named volume). See
+[examples/README.md](examples/README.md).
 
 ## Development
 

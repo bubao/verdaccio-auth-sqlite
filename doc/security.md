@@ -53,6 +53,8 @@ openssl rand -hex 32
 | 账号枚举 | 认证失败统一文案；日志区分级别仅供管理员排查 |
 | 传输窃听 | 由 Verdaccio / 反向代理 TLS 负责，插件不自行加密 |
 | 本地文件读取 | 依赖 SQLite 文件与配置文件的操作系统权限 |
+| 暴力破解 | 连续失败计数 + 临时锁定窗口（见 §9）；仅对存在的账号计数 |
+| 已删除账号的残留 token | 包级操作实时查库立即拒绝；轻量端点见 §8 说明 |
 
 ## 6. 管理通道的访问控制
 
@@ -77,3 +79,33 @@ openssl rand -hex 32
   `group_users` / `group_scopes_users` 关联；若仍是分组拥有者需先移交或删除
   分组）。
 - 保留近期备份以便溯源。
+
+## 8. npm Token 的生命周期（删除账号 ≠ 立即全面失效）
+
+- Verdaccio 签发的 npm token 是服务端 JWT（由平台密钥签名），验签在 Verdaccio
+  内部完成；认证插件接口（`authenticate` / `adduser` / `changePassword` /
+  `allow_*`）**不提供 token 撤销回调**，插件无法主动使旧 token 失效。
+- 本插件的授权回调（`allow_access` / `allow_publish` / `allow_unpublish`）每
+  次请求都按 token 中的用户名**实时查询数据库**：用户被删除后，其对包的所有
+  读写操作会被立即拒绝。
+- 仅依赖 token 验签、不查库的轻量端点（如 `npm whoami`）可能仍认可旧 token，
+  直至其自然过期。
+- 需要**立即全面失效**时：轮换 Verdaccio 的 JWT 签名密钥（会使全部已签发
+  token 失效，用户需重新 login）；常规场景依赖上述实时授权查询即可。
+- **删除账号时清理 token**：token 实际持久化在 Verdaccio 的
+  `<storage>/.token-db.json`（默认 local-storage-legacy，不在本插件的 SQLite
+  库中）。使用 `pnpm user:remove <username> --purge-tokens <storage-dir>`
+  可在删除账号的同时把该用户名下的 token 记录整条移除（原子写回、无记录时
+  安全提示），配合包级实时授权实现完整失效闭环。
+
+## 9. 登录防爆破
+
+- 配置项：`max_login_failures`（默认 5，设为 0 关闭）与 `lockout_minutes`
+  （默认 15）。同一账号连续认证失败达到阈值后进入临时锁定，锁定期间即使
+  口令正确也会被拒绝；到期后自动恢复。
+- 仅对**存在的账号**记录失败：用户不存在时不计数，避免攻击者利用锁定窗口
+  探测用户名是否存在。
+- 认证成功自动清零计数；失败响应保持统一文案，不向调用方泄露锁定状态；
+  锁定事件记入服务端日志供排查。
+- 计数集中存储在 SQLite 的 `login_attempts` 表（非进程内存），多 worker /
+  多实例部署下全局生效。
