@@ -19,6 +19,8 @@
  *   pnpm user:get <username> [--db ...]
  *   pnpm user:passwd <username> [--db ...] [--secret <salt>] [--password <pw>]
  *   pnpm user:set-role <username> <admin|user> [--db ...]
+ *   pnpm user:disable <username> [--db ...]   禁用用户（禁止其登录与管理操作）
+ *   pnpm user:enable <username> [--db ...]    恢复已禁用的用户
  *   pnpm user:remove <username> [--db ...] [--force] [--purge-tokens <storage-dir>]
  *
  * 分组与包授权（同样需 --as <admin>）：
@@ -33,8 +35,21 @@
  *   pnpm revoke <package> user:<name>|group:<name>
  *   pnpm pkg:list [package]
  *   pnpm audit:list [limit]
+ *   pnpm audit:export [--out file] [--format json|csv]  导出全量审计事件
+ *   pnpm audit:prune --before YYYY-MM-DD  清理早于该日的审计事件
+ *   pnpm db:backup <target> [--force]    在线热备（VACUUM INTO）到目标文件
+ *   pnpm db:restore <source> [--force]   从备份恢复到 --db（先校验完整性）
+ *   pnpm security:status                 查看有失败计数/锁定的账号
+ *   pnpm tokens:list <username> --storage <dir>  查看某用户名下本地 npm token
+ *   pnpm invite:create [--note text] [--expires-in days]  创建一次性邀请码
+ *   pnpm invite:list                     列出全部邀请码
+ *   pnpm invite:revoke <code>            撤销邀请码
  *   pnpm user:export [--out file]     导出全部账号（含口令哈希，JSON）
  *   pnpm user:import <file|-> [--on-duplicate error|skip|overwrite]
+ *
+ * 密码策略：add / passwd 读取环境变量 AUTH_SQLITE_PASSWORD_MIN_LENGTH /
+ * AUTH_SQLITE_PASSWORD_REQUIRE_MIXED_CASE / AUTH_SQLITE_PASSWORD_REQUIRE_NUMBER，
+ * 与 verdaccio.yaml 的 auth.auth-sqlite.password_policy 对齐（避免管理通道绕过策略）。
  *
  * --secret 缺省时读取环境变量 AUTH_SQLITE_PASSWORD_SECRET；两者都没有则按
  * 插件约定明文存储（仅测试环境，会有警告）。
@@ -42,83 +57,56 @@
  * 与插件的关系：本工具是管理员通道，不受 auth.allow_registration（锁注册）
  * 开关影响——锁定远程注册后，账号仍由此处创建与维护。
  */
-import { access, readFile, rename, writeFile } from 'node:fs/promises';
-import { join, resolve } from 'node:path';
+import { access, copyFile, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { dirname, join, resolve } from 'node:path';
+import * as crypto from 'node:crypto';
 import readline from 'node:readline/promises';
+import Database from 'better-sqlite3';
 
 // 直接使用 lib/ 编译产物（由 pnpm install / prepare 或 prepack 生成），
 // 不再每次命令都重新构建；产物缺失时给出可操作的提示。
 let SqliteStore;
 let hashPassword;
+let checkPassword;
+let createTranslator;
+let loadLocaleDir;
+let createMessageCatalog;
 let ROLES;
 let isAdminRole;
+let resolveGrantTarget;
+// 当前进程独立的消息目录实例：与插件一致隔离注册副作用，
+// createTranslator / loadLocaleDir 均绑定该实例。
+let catalog;
+// 当前语言的翻译函数：初始按环境变量解析，main() 中可被 --locale 覆盖。
+let t;
+// 分两步加载：先只加载自包含的 i18n（失败时没有任何目录可用，只能输出固定提示），
+// 再加载其余模块（失败时已有 t，可走 cli.error.lib_load_failed）。
 try {
-	({ SqliteStore } = await import('../lib/src/db.js'));
-	({ hashPassword } = await import('../lib/src/password.js'));
+	({ createTranslator, loadLocaleDir, createMessageCatalog } = await import('../lib/src/i18n/index.js'));
+	catalog = createMessageCatalog();
+	t = createTranslator(process.env.AUTH_SQLITE_LOCALE, catalog);
+} catch (error) {
+	process.stderr.write(
+		`无法加载 lib/ 编译产物：${error?.message ?? error}\n请先执行 \`pnpm install\`（必要时再 \`pnpm build\`）\n`,
+	);
+	process.exit(1);
+}
+try {
+	({ SqliteStore } = await import('../lib/src/db/index.js'));
+	({ hashPassword, checkPassword } = await import('../lib/src/password.js'));
 	({ ROLES, isAdminRole } = await import('../lib/src/roles.js'));
-} catch {
-	process.stderr.write('无法加载 lib/ 编译产物：请先执行 `pnpm install`（必要时再 `pnpm build`）\n');
+	({ resolveGrantTarget } = await import('../lib/src/grants.js'));
+} catch (error) {
+	process.stderr.write(`${t('cli.error.lib_load_failed', { error: error?.message ?? error })}\n`);
 	process.exit(1);
 }
 
 const DEFAULT_DB = 'file:./data/verdaccio.db';
 
-const HELP = `用法: user:<command> [选项]
-
-命令:
-  add <username>            创建用户（口令交互输入，或用 --password）
-  list                      列出全部用户
-  get <username>            查看用户详情与所属分组
-  passwd <username>         重置用户口令（无需旧口令）
-  set-role <user> <role>   授予/撤销管理员（admin | user）
-  remove <username>         删除用户（交互确认，或用 --force；--purge-tokens <dir>
-                            同时清除 Verdaccio token 库中该用户的 token）
-
-分组:
-  group:add <name>          新建分组（--owner 指定拥有者，缺省为 --as 的管理员）
-  group:rename <old> <new>  重命名分组
-  group:remove <name>       删除分组及其成员/scope 关联（交互确认，或用 --force）
-  group:list                列出全部分组
-  group:members <name>      列出分组成员
-  group:add-member <g> <u>   添加分组成员
-  group:remove-member <g> <u> 移除分组成员
-
-包授权:
-  grant <pkg> user:<u>|group:<g>   授予用户/分组对某包的访问权（同时登记该包）
-  revoke <pkg> user:<u>|group:<g>  撤销授权
-  pkg:list [package]               查看包授权明细（可只看某个包）
-
-审计:
-  audit:list [limit]          查看最近的审计事件（默认 50 条，倒序）
-
-备份与迁移:
-  export [--out file]         导出全部账号为 JSON（含口令哈希，等同密码库，注意保管）
-  import <file|->             从 JSON 导入账号（--on-duplicate error|skip|overwrite）
-
-公共选项:
-  --db <url>                SQLite 位置（默认 file:./data/verdaccio.db）
-  --as <admin>              以该管理员身份执行（校验其口令与角色，必填）
-  --admin-password <pw>     非交互模式指定管理员口令（会留在 shell 历史，慎用）
-  --secret <salt>           PBKDF2 盐值（默认取环境变量 AUTH_SQLITE_PASSWORD_SECRET）
-  --password <pw>           非交互模式指定新口令（会留在 shell 历史，慎用）
-  --role <admin|user>       add 时指定角色；缺省：首个用户 admin，其余 user
-  --owner <username>        group:add 时指定拥有者（缺省为 --as 的管理员）
-  --force                   删除时跳过确认
-  --purge-tokens <dir>      remove 时清理该 storage 目录下 .token-db.json 中
-                             对应用户的 token（auth 库的 SQLite 不存 token）
-  -h, --help                显示帮助
-
-示例:
-  pnpm user:add alice                       # 空库首用户自动成为 admin
-  pnpm user:list --as alice                 # 校验 alice 的管理员口令后列出
-  pnpm user:set-role bob admin --as alice
-  pnpm user:remove bob --force --as alice
-  pnpm group:add team-a --as alice          # 由 alice 拥有的分组
-  pnpm group:members team-a --as alice
-  pnpm grant my-pkg group:team-a --as alice
-  pnpm revoke my-pkg user:bob --as alice
-  pnpm pkg:list --as alice
-`;
+/** 帮助文本（走 i18n 目录，随 --locale / AUTH_SQLITE_LOCALE 切换） */
+function helpText() {
+	return t('cli.help');
+}
 
 // kebab-case 选项名转 camelCase 键名（--admin-password -> adminPassword）
 function toCamel(name) {
@@ -129,7 +117,27 @@ function parseArgs(argv) {
 	const options = { positional: [] };
 	for (let i = 0; i < argv.length; i++) {
 		const arg = argv[i];
-		if (['--db', '--secret', '--password', '--as', '--admin-password', '--role', '--owner', '--out', '--on-duplicate', '--purge-tokens'].includes(arg)) {
+		if (
+			[
+				'--db',
+				'--secret',
+				'--password',
+				'--as',
+				'--admin-password',
+				'--role',
+				'--owner',
+				'--out',
+				'--on-duplicate',
+				'--purge-tokens',
+				'--storage',
+				'--format',
+				'--before',
+				'--note',
+				'--expires-in',
+				'--locale',
+				'--locale-dir',
+			].includes(arg)
+		) {
 			options[toCamel(arg.slice(2))] = argv[++i];
 		} else if (arg === '--force') {
 			options.force = true;
@@ -140,7 +148,7 @@ function parseArgs(argv) {
 			if (eq > 2) {
 				options[toCamel(arg.slice(2, eq))] = arg.slice(eq + 1);
 			} else {
-				throw new Error(`无法解析参数: ${arg}`);
+				throw new Error(t('cli.error.parse_args', { arg }));
 			}
 		} else {
 			options.positional.push(arg);
@@ -151,7 +159,7 @@ function parseArgs(argv) {
 
 /** 交互式读入口令（不回显）；非 TTY 返回 null，调用方改用 --password */
 function promptHidden(text) {
-	return new Promise(resolve => {
+	return new Promise((resolve) => {
 		if (!process.stdin.isTTY) {
 			resolve(null);
 			return;
@@ -166,7 +174,7 @@ function promptHidden(text) {
 			stdin.setRawMode(false);
 			stdin.pause();
 		};
-		const onData = chunk => {
+		const onData = (chunk) => {
 			for (const ch of chunk.toString('utf8')) {
 				if (ch === '\r' || ch === '\n') {
 					finish();
@@ -209,26 +217,31 @@ async function authorizeAdmin(store, options) {
 		return;
 	}
 	if (!options.as) {
-		throw new Error('缺少 --as <admin>：用户管理需以管理员身份执行');
+		throw new Error(t('cli.error.missing_as'));
 	}
-	const password = options.adminPassword ?? (await promptHidden(`请输入 ${options.as} 的管理员口令: `));
+	const password =
+		options.adminPassword ?? (await promptHidden(t('cli.prompt.admin_password', { username: options.as })));
 	if (password === null) {
-		throw new Error('无法读取管理员口令：请在交互式终端运行，或使用 --admin-password 指定');
+		throw new Error(t('cli.error.admin_password_unreadable'));
 	}
-	const user = store.findByCredentials(options.as, hashPassword(password, resolveSecret(options)));
+	const user = store.findByCredentials(options.as, password, resolveSecret(options));
 	if (!user) {
-		throw new Error(`管理员 ${options.as} 的口令错误或账号不存在`);
+		throw new Error(t('cli.error.admin_auth', { username: options.as }));
+	}
+	// 禁用优先于角色判定：被禁用的账号不应暴露其角色信息
+	if (user.disabled_at) {
+		throw new Error(t('cli.error.admin_disabled', { username: options.as }));
 	}
 	if (!isAdminRole(user.role)) {
-		throw new Error(`用户 ${options.as} 不是管理员（role=${user.role}）`);
+		throw new Error(t('cli.error.not_admin', { username: options.as, role: user.role }));
 	}
 }
 
-/** 解析盐值（与插件一致：--secret > 环境变量 > 空） */
+/** 解析 pepper（与插件一致：--secret > 环境变量 > 空；为空时仍按随机盐哈希） */
 function resolveSecret(options, warn = false) {
 	const secret = options.secret ?? process.env.AUTH_SQLITE_PASSWORD_SECRET ?? '';
 	if (warn && secret.length === 0) {
-		process.stderr.write('[warn] 未提供 --secret / AUTH_SQLITE_PASSWORD_SECRET，将明文存储口令（仅限测试环境）\n');
+		process.stderr.write(`${t('cli.warn.plain_secret')}\n`);
 	}
 	return secret;
 }
@@ -238,31 +251,62 @@ async function resolvePassword(provided) {
 	if (provided !== undefined) {
 		return provided;
 	}
-	const password = await promptHidden('请输入新口令: ');
+	const password = await promptHidden(t('cli.prompt.new_password'));
 	if (password === null) {
-		throw new Error('无法读取口令：请在交互式终端中运行，或使用 --password 指定');
+		throw new Error(t('cli.error.password_unreadable'));
 	}
-	const again = await promptHidden('请再次输入新口令: ');
+	const again = await promptHidden(t('cli.prompt.confirm_password'));
 	if (again !== password) {
-		throw new Error('两次输入的口令不一致');
+		throw new Error(t('cli.error.password_mismatch'));
 	}
 	return password;
+}
+
+/**
+ * 解析 CLI 侧密码策略（环境变量），与插件 password_policy 对齐：
+ * AUTH_SQLITE_PASSWORD_MIN_LENGTH / _REQUIRE_MIXED_CASE / _REQUIRE_NUMBER。
+ * 未设置的环境变量不参与校验（不改变既有行为）。
+ */
+function resolvePasswordPolicy() {
+	const policy = {};
+	const minLength = Number(process.env.AUTH_SQLITE_PASSWORD_MIN_LENGTH ?? 0);
+	if (Number.isInteger(minLength) && minLength > 0) {
+		policy.minLength = minLength;
+	}
+	const flag = (value) => ['1', 'true', 'yes', 'on'].includes(String(value).toLowerCase());
+	if (
+		process.env.AUTH_SQLITE_PASSWORD_REQUIRE_MIXED_CASE !== undefined &&
+		flag(process.env.AUTH_SQLITE_PASSWORD_REQUIRE_MIXED_CASE)
+	) {
+		policy.requireMixedCase = true;
+	}
+	if (
+		process.env.AUTH_SQLITE_PASSWORD_REQUIRE_NUMBER !== undefined &&
+		flag(process.env.AUTH_SQLITE_PASSWORD_REQUIRE_NUMBER)
+	) {
+		policy.requireNumber = true;
+	}
+	return policy;
+}
+
+/** 校验明文口令是否满足策略，不满足抛错（与插件共用实现与文案目录） */
+function assertPasswordPolicy(password, policy) {
+	const check = checkPassword(password, policy);
+	if (!check.ok) {
+		const reasons = check.issues
+			.map((issue) =>
+				t(`policy.${issue.code}`, issue.code === 'min_length' ? { min: issue.expected ?? 0 } : undefined),
+			)
+			.join('; ');
+		throw new Error(t('cli.error.policy', { reasons }));
+	}
 }
 
 /** 断言角色合法，非法时抛错 */
 function assertRole(role) {
 	if (!ROLES.includes(role)) {
-		throw new Error(`非法角色 "${role}"（应为 ${ROLES.join(' / ')}）`);
+		throw new Error(t('cli.error.invalid_role', { role, roles: ROLES.join(' / ') }));
 	}
-}
-
-/** 解析授权目标 user:<name> | group:<name> */
-function parseGrantTarget(spec) {
-	const idx = spec.indexOf(':');
-	if (idx <= 0 || idx === spec.length - 1) {
-		throw new Error(`非法授权目标 "${spec}"（应为 user:<name> 或 group:<name>）`);
-	}
-	return { kind: spec.slice(0, idx), name: spec.slice(idx + 1) };
 }
 
 /** 异步判断路径是否存在 */
@@ -301,7 +345,7 @@ async function purgeUserTokens(storageDir, username) {
 	try {
 		db = JSON.parse(await readFile(file, 'utf8'));
 	} catch {
-		throw new Error(`无法解析 ${file}（不是合法 JSON）：已中止，未做修改以免破坏 Verdaccio token 库`);
+		throw new Error(t('cli.error.token_db_invalid', { file }));
 	}
 	if (db === null || typeof db !== 'object' || !Array.isArray(db[username])) {
 		return { found: false, removed: 0 };
@@ -315,15 +359,50 @@ async function purgeUserTokens(storageDir, username) {
 	return { found: true, removed };
 }
 
+/**
+ * 读取 <storage>/.token-db.json 中某用户的 token 列表（只读，供 tokens:list）。
+ * @returns token 对象数组；文件不存在或无该用户返回 null
+ */
+async function readUserTokens(storageDir, username) {
+	const file = join(resolve(storageDir), '.token-db.json');
+	if (!(await pathExists(file))) {
+		return null;
+	}
+	let db;
+	try {
+		db = JSON.parse(await readFile(file, 'utf8'));
+	} catch {
+		throw new Error(t('cli.error.token_db_invalid_read', { file }));
+	}
+	if (db === null || typeof db !== 'object' || !Array.isArray(db[username])) {
+		return null;
+	}
+	return db[username];
+}
+
+/** CSV 字段转义（含逗号/引号/换行时加引号并双写内部引号） */
+function csvCell(value) {
+	const text = value === null || value === undefined ? '' : String(value);
+	if (/[",\r\n]/.test(text)) {
+		return `"${text.replace(/"/g, '""')}"`;
+	}
+	return text;
+}
+
+/** 生成一次性邀请码（URL 安全、12 字符） */
+function generateInviteCode() {
+	return crypto.randomBytes(9).toString('base64url');
+}
+
 /** 解析 group:add 的拥有者：--owner 优先，否则为 --as 的管理员 */
 function resolveGroupOwner(store, options) {
 	const ownerName = options.owner ?? options.as;
 	if (!ownerName) {
-		throw new Error('请通过 --owner 指定分组拥有者，或以 --as <admin> 执行（默认由其拥有）');
+		throw new Error(t('cli.error.group_owner_required'));
 	}
 	const owner = store.findByUsername(ownerName);
 	if (!owner) {
-		throw new Error(`拥有者 ${ownerName} 不存在`);
+		throw new Error(t('cli.error.owner_missing', { name: ownerName }));
 	}
 	return owner;
 }
@@ -331,41 +410,44 @@ function resolveGroupOwner(store, options) {
 const commands = {
 	async add(options, args, store) {
 		const username = args[0];
-		if (!username) throw new Error('缺少用户名');
+		if (!username) throw new Error(t('cli.error.missing_username'));
 		assertRole(options.role ?? 'user');
 		if (store.findByUsername(username)) {
-			throw new Error(`用户 ${username} 已存在`);
+			throw new Error(t('cli.error.user_exists', { name: username }));
 		}
 		const secret = resolveSecret(options, true);
 		const password = await resolvePassword(options.password);
+		assertPasswordPolicy(password, resolvePasswordPolicy());
 
 		const isEmpty = store.countUsers() === 0;
-		const role = isEmpty ? 'admin' : options.role ?? 'user';
+		const role = isEmpty ? 'admin' : (options.role ?? 'user');
 		if (isEmpty) {
-			process.stdout.write('[info] 数据库为空，首个用户自动设为 admin\n');
+			process.stdout.write(`${t('cli.info.bootstrap')}\n`);
 		}
 		store.createUser({ username, password: hashPassword(password, secret), role });
-		process.stdout.write(`用户 ${username} 创建成功（role=${role}）\n`);
+		process.stdout.write(`${t('cli.info.user_created', { name: username, role })}\n`);
 	},
 
 	async list(options, args, store) {
 		const rows = store.listUsers();
 		if (rows.length === 0) {
-			process.stdout.write('（暂无用户）\n');
+			process.stdout.write(`${t('cli.empty.users')}\n`);
 			return;
 		}
-		process.stdout.write(['id', 'username', 'role', 'email', 'created_at'].join('\t') + '\n');
+		process.stdout.write(['id', 'username', 'role', 'created_at', 'disabled_at'].join('\t') + '\n');
 		for (const row of rows) {
-			process.stdout.write(`${row.id}\t${row.username}\t${row.role}\t${row.email ?? ''}\t${row.created_at}\n`);
+			process.stdout.write(
+				`${row.id}\t${row.username}\t${row.role}\t${row.created_at}\t${row.disabled_at ?? ''}\n`,
+			);
 		}
 	},
 
 	async get(options, args, store) {
 		const username = args[0];
-		if (!username) throw new Error('缺少用户名');
+		if (!username) throw new Error(t('cli.error.missing_username'));
 		const user = store.findByUsername(username);
 		if (!user) {
-			throw new Error(`用户 ${username} 不存在`);
+			throw new Error(t('cli.error.user_missing', { name: username }));
 		}
 		const groups = store.groupsOf(user.id);
 		process.stdout.write(
@@ -373,60 +455,87 @@ const commands = {
 				`id:        ${user.id}`,
 				`username:  ${user.username}`,
 				`role:      ${user.role}`,
-				`email:     ${user.email ?? ''}`,
 				`created:   ${user.created_at}`,
 				`updated:   ${user.updated_at}`,
-				`groups:    ${groups.length > 0 ? groups.join(', ') : '（无）'}`,
+				`disabled:  ${user.disabled_at ?? t('cli.get.none')}`,
+				`groups:    ${groups.length > 0 ? groups.join(', ') : t('cli.get.none')}`,
 			].join('\n') + '\n',
 		);
 	},
 
 	async passwd(options, args, store) {
 		const username = args[0];
-		if (!username) throw new Error('缺少用户名');
+		if (!username) throw new Error(t('cli.error.missing_username'));
 		const secret = resolveSecret(options, true);
 		const password = await resolvePassword(options.password);
+		assertPasswordPolicy(password, resolvePasswordPolicy());
 		const user = store.findByUsername(username);
 		if (!user) {
-			throw new Error(`用户 ${username} 不存在`);
+			throw new Error(t('cli.error.user_missing', { name: username }));
 		}
 		store.updatePassword(user.id, hashPassword(password, secret));
-		process.stdout.write(`用户 ${username} 的口令已重置\n`);
+		process.stdout.write(`${t('cli.info.password_reset', { name: username })}\n`);
 	},
 
 	async 'set-role'(options, args, store) {
 		const [username, role] = args;
-		if (!username || !role) throw new Error('用法: user:set-role <username> <admin|user>');
+		if (!username || !role) throw new Error(t('cli.error.usage_set_role'));
 		assertRole(role);
 		const target = store.findByUsername(username);
 		if (!target) {
-			throw new Error(`用户 ${username} 不存在`);
+			throw new Error(t('cli.error.user_missing', { name: username }));
 		}
 		if (isAdminRole(target.role) && role !== 'admin' && store.countAdmins() <= 1) {
-			throw new Error(`拒绝降级：${username} 是当前唯一的管理员`);
+			throw new Error(t('cli.error.last_admin_downgrade', { name: username }));
 		}
 		store.updateRole(target.id, role);
-		process.stdout.write(`用户 ${username} 的角色已更新为 ${role}\n`);
+		process.stdout.write(`${t('cli.info.role_updated', { name: username, role })}\n`);
+	},
+
+	async 'user:disable'(options, args, store) {
+		const username = args[0];
+		if (!username) throw new Error(t('cli.error.missing_username'));
+		const target = store.findByUsername(username);
+		if (!target) {
+			throw new Error(t('cli.error.user_missing', { name: username }));
+		}
+		// 与 set-role / remove 同族保护：不允许禁用「唯一处于启用状态」的管理员
+		if (isAdminRole(target.role) && store.countEnabledAdmins() <= 1) {
+			throw new Error(t('cli.error.last_admin_disable', { name: username }));
+		}
+		store.setDisabled(target.id, new Date().toISOString());
+		process.stdout.write(`${t('cli.info.user_disabled', { name: username })}\n`);
+	},
+
+	async 'user:enable'(options, args, store) {
+		const username = args[0];
+		if (!username) throw new Error(t('cli.error.missing_username'));
+		const target = store.findByUsername(username);
+		if (!target) {
+			throw new Error(t('cli.error.user_missing', { name: username }));
+		}
+		store.setDisabled(target.id, null);
+		process.stdout.write(`${t('cli.info.user_enabled', { name: username })}\n`);
 	},
 
 	async remove(options, args, store) {
 		const username = args[0];
-		if (!username) throw new Error('缺少用户名');
+		if (!username) throw new Error(t('cli.error.missing_username'));
 		const user = store.findByUsername(username);
 		if (!user) {
-			throw new Error(`用户 ${username} 不存在`);
+			throw new Error(t('cli.error.user_missing', { name: username }));
 		}
 		if (isAdminRole(user.role) && store.countAdmins() <= 1) {
-			throw new Error(`拒绝删除：${username} 是当前唯一的管理员`);
+			throw new Error(t('cli.error.last_admin_delete', { name: username }));
 		}
 		const ownedGroups = store.ownedGroupCount(user.id);
 		if (ownedGroups > 0) {
-			throw new Error(`用户 ${username} 仍是 ${ownedGroups} 个分组的拥有者，请先移交或删除这些分组`);
+			throw new Error(t('cli.error.owns_groups', { name: username, count: ownedGroups }));
 		}
 		if (!options.force) {
-			const ok = await confirm(`确认删除用户 ${username} 及其授权记录？(y/N) `);
+			const ok = await confirm(t('cli.confirm.remove_user', { name: username }));
 			if (!ok) {
-				process.stdout.write('已取消\n');
+				process.stdout.write(`${t('cli.info.cancelled')}\n`);
 				return;
 			}
 		}
@@ -434,60 +543,60 @@ const commands = {
 		if (options.purgeTokens) {
 			const result = await purgeUserTokens(options.purgeTokens, username);
 			if (result.found) {
-				process.stdout.write(`已清除 ${username} 在 Verdaccio token 库中的 ${result.removed} 个 token\n`);
+				process.stdout.write(`${t('cli.info.tokens_purged', { name: username, count: result.removed })}\n`);
 			} else {
-				process.stdout.write(`未发现 ${username} 的 token 记录（.token-db.json 不存在或无该用户）\n`);
+				process.stdout.write(`${t('cli.info.tokens_absent', { name: username })}\n`);
 			}
 		}
-		process.stdout.write(`用户 ${username} 已删除\n`);
+		process.stdout.write(`${t('cli.info.user_removed', { name: username })}\n`);
 	},
 
 	async 'group:add'(options, args, store) {
 		const name = args[0];
-		if (!name) throw new Error('缺少分组名');
+		if (!name) throw new Error(t('cli.error.missing_group'));
 		if (store.findGroupByName(name)) {
-			throw new Error(`分组 ${name} 已存在`);
+			throw new Error(t('cli.error.group_exists', { name }));
 		}
 		const owner = resolveGroupOwner(store, options);
 		store.createGroup(name, owner.id);
-		process.stdout.write(`分组 ${name} 创建成功（owner=${owner.username}）\n`);
+		process.stdout.write(`${t('cli.info.group_created', { name, owner: owner.username })}\n`);
 	},
 
 	async 'group:rename'(options, args, store) {
 		const [oldName, newName] = args;
-		if (!oldName || !newName) throw new Error('用法: group:rename <old> <new>');
+		if (!oldName || !newName) throw new Error(t('cli.error.usage_group_rename'));
 		const group = store.findGroupByName(oldName);
-		if (!group) throw new Error(`分组 ${oldName} 不存在`);
+		if (!group) throw new Error(t('cli.error.group_missing', { name: oldName }));
 		if (oldName !== newName && store.findGroupByName(newName)) {
-			throw new Error(`分组名 ${newName} 已被占用`);
+			throw new Error(t('cli.error.group_name_taken', { name: newName }));
 		}
 		store.renameGroup(group.id, newName);
-		process.stdout.write(`分组 ${oldName} 已重命名为 ${newName}\n`);
+		process.stdout.write(`${t('cli.info.group_renamed', { old: oldName, new: newName })}\n`);
 	},
 
 	async 'group:remove'(options, args, store) {
 		const name = args[0];
-		if (!name) throw new Error('缺少分组名');
+		if (!name) throw new Error(t('cli.error.missing_group'));
 		const group = store.findGroupByName(name);
-		if (!group) throw new Error(`分组 ${name} 不存在`);
+		if (!group) throw new Error(t('cli.error.group_missing', { name }));
 		if (!options.force) {
-			const ok = await confirm(`确认删除分组 ${name} 及其成员与授权关联？(y/N) `);
+			const ok = await confirm(t('cli.confirm.remove_group', { name }));
 			if (!ok) {
-				process.stdout.write('已取消\n');
+				process.stdout.write(`${t('cli.info.cancelled')}\n`);
 				return;
 			}
 		}
 		store.deleteGroupCascade(group.id);
-		process.stdout.write(`分组 ${name} 已删除\n`);
+		process.stdout.write(`${t('cli.info.group_removed', { name })}\n`);
 	},
 
 	async 'group:list'(options, args, store) {
 		const groups = store.listGroups();
 		if (groups.length === 0) {
-			process.stdout.write('（暂无分组）\n');
+			process.stdout.write(`${t('cli.empty.groups')}\n`);
 			return;
 		}
-		const nameOf = new Map(store.listUsers().map(row => [row.id, row.username]));
+		const nameOf = new Map(store.listUsers().map((row) => [row.id, row.username]));
 		process.stdout.write(['id', 'name', 'owner', 'members'].join('\t') + '\n');
 		for (const group of groups) {
 			process.stdout.write(
@@ -498,80 +607,77 @@ const commands = {
 
 	async 'group:members'(options, args, store) {
 		const name = args[0];
-		if (!name) throw new Error('缺少分组名');
+		if (!name) throw new Error(t('cli.error.missing_group'));
 		const group = store.findGroupByName(name);
-		if (!group) throw new Error(`分组 ${name} 不存在`);
+		if (!group) throw new Error(t('cli.error.group_missing', { name }));
 		const members = store.groupMembers(group.id);
-		process.stdout.write(members.length > 0 ? `${members.join('\n')}\n` : '（暂无成员）\n');
+		process.stdout.write(members.length > 0 ? `${members.join('\n')}\n` : `${t('cli.empty.members')}\n`);
 	},
 
 	async 'group:add-member'(options, args, store) {
 		const [groupName, username] = args;
-		if (!groupName || !username) throw new Error('用法: group:add-member <group> <username>');
+		if (!groupName || !username) throw new Error(t('cli.error.usage_group_member_add'));
 		const group = store.findGroupByName(groupName);
-		if (!group) throw new Error(`分组 ${groupName} 不存在`);
+		if (!group) throw new Error(t('cli.error.group_missing', { name: groupName }));
 		const user = store.findByUsername(username);
-		if (!user) throw new Error(`用户 ${username} 不存在`);
+		if (!user) throw new Error(t('cli.error.user_missing', { name: username }));
 		store.addGroupMember(group.id, user.id);
-		process.stdout.write(`已将 ${username} 加入分组 ${groupName}\n`);
+		process.stdout.write(`${t('cli.info.member_added', { user: username, group: groupName })}\n`);
 	},
 
 	async 'group:remove-member'(options, args, store) {
 		const [groupName, username] = args;
-		if (!groupName || !username) throw new Error('用法: group:remove-member <group> <username>');
+		if (!groupName || !username) throw new Error(t('cli.error.usage_group_member_remove'));
 		const group = store.findGroupByName(groupName);
-		if (!group) throw new Error(`分组 ${groupName} 不存在`);
+		if (!group) throw new Error(t('cli.error.group_missing', { name: groupName }));
 		const user = store.findByUsername(username);
-		if (!user) throw new Error(`用户 ${username} 不存在`);
+		if (!user) throw new Error(t('cli.error.user_missing', { name: username }));
 		store.removeGroupMember(group.id, user.id);
-		process.stdout.write(`已将 ${username} 移出分组 ${groupName}\n`);
+		process.stdout.write(`${t('cli.info.member_removed', { user: username, group: groupName })}\n`);
 	},
 
 	async grant(options, args, store) {
 		const [pkgName, targetSpec] = args;
-		if (!pkgName || !targetSpec) throw new Error('用法: grant <package> user:<name>|group:<name>');
-		const target = parseGrantTarget(targetSpec);
+		if (!pkgName || !targetSpec) throw new Error(t('cli.error.usage_grant'));
+		// 先校验授权目标再登记包：无效目标不应在库里留下空包行
+		const resolved = resolveGrantTarget(store, t, targetSpec);
+		if ('status' in resolved) throw new Error(resolved.message);
 		const pkgId = store.registerPackage(pkgName);
-		if (target.kind === 'user') {
-			const user = store.findByUsername(target.name);
-			if (!user) throw new Error(`用户 ${target.name} 不存在`);
-			store.grantPackageToUser(pkgId, user.id);
-		} else if (target.kind === 'group') {
-			const group = store.findGroupByName(target.name);
-			if (!group) throw new Error(`分组 ${target.name} 不存在`);
-			store.grantPackageToGroup(pkgId, group.id);
+		if ('userId' in resolved) {
+			store.grantPackageToUser(pkgId, resolved.userId);
 		} else {
-			throw new Error(`未知授权目标类型 "${target.kind}"（应为 user 或 group）`);
+			store.grantPackageToGroup(pkgId, resolved.groupId);
 		}
-		process.stdout.write(`已授予 ${pkgName} -> ${target.kind}:${target.name}\n`);
+		const kind = 'userId' in resolved ? 'user' : 'group';
+		const name = targetSpec.slice(targetSpec.indexOf(':') + 1);
+		process.stdout.write(`${t('cli.info.granted', { pkg: pkgName, kind, name })}\n`);
 	},
 
 	async revoke(options, args, store) {
 		const [pkgName, targetSpec] = args;
-		if (!pkgName || !targetSpec) throw new Error('用法: revoke <package> user:<name>|group:<name>');
-		const target = parseGrantTarget(targetSpec);
+		if (!pkgName || !targetSpec) throw new Error(t('cli.error.usage_revoke'));
+		const resolved = resolveGrantTarget(store, t, targetSpec);
+		if ('status' in resolved) throw new Error(resolved.message);
 		const pkg = store.findPackageByName(pkgName);
-		if (!pkg) throw new Error(`包 ${pkgName} 尚未登记（无授权记录）`);
-		if (target.kind === 'user') {
-			const user = store.findByUsername(target.name);
-			if (!user) throw new Error(`用户 ${target.name} 不存在`);
-			store.revokePackageFromUser(pkg.id, user.id);
-		} else if (target.kind === 'group') {
-			const group = store.findGroupByName(target.name);
-			if (!group) throw new Error(`分组 ${target.name} 不存在`);
-			store.revokePackageFromGroup(pkg.id, group.id);
+		if (!pkg) throw new Error(t('cli.error.pkg_not_registered', { name: pkgName }));
+		if ('userId' in resolved) {
+			store.revokePackageFromUser(pkg.id, resolved.userId);
 		} else {
-			throw new Error(`未知授权目标类型 "${target.kind}"（应为 user 或 group）`);
+			store.revokePackageFromGroup(pkg.id, resolved.groupId);
 		}
-		process.stdout.write(`已撤销 ${pkgName} -> ${target.kind}:${target.name}\n`);
+		const kind = 'userId' in resolved ? 'user' : 'group';
+		const name = targetSpec.slice(targetSpec.indexOf(':') + 1);
+		process.stdout.write(`${t('cli.info.revoked', { pkg: pkgName, kind, name })}\n`);
 	},
 
 	async export(options, args, store) {
-		const rows = store.listUserRecords().map(row => ({ username: row.username, password: row.password, role: row.role }));
+		const rows = store
+			.listUserRecords()
+			.map((row) => ({ username: row.username, password: row.password, role: row.role }));
 		const json = `${JSON.stringify(rows, null, 2)}\n`;
 		if (options.out) {
 			await writeFile(resolve(options.out), json);
-			process.stderr.write(`已导出 ${rows.length} 个账号到 ${options.out}（含口令哈希，请按密码库级别保管）\n`);
+			process.stderr.write(`${t('cli.info.exported', { count: rows.length, path: options.out })}\n`);
 			return;
 		}
 		process.stdout.write(json);
@@ -579,32 +685,32 @@ const commands = {
 
 	async import(options, args, store) {
 		const source = args[0];
-		if (!source) throw new Error('用法: import <file|->（- 表示从标准输入读取）');
+		if (!source) throw new Error(t('cli.error.usage_import'));
 		let text;
 		try {
 			text = source === '-' ? await readStdin() : await readFile(source, 'utf8');
 		} catch {
-			throw new Error(`无法读取文件: ${source}`);
+			throw new Error(t('cli.error.file_read', { path: source }));
 		}
 		let data;
 		try {
 			data = JSON.parse(text);
 		} catch {
-			throw new Error('JSON 解析失败');
+			throw new Error(t('cli.error.json_invalid'));
 		}
 		if (!Array.isArray(data)) {
-			throw new Error('导入内容必须是用户对象数组');
+			throw new Error(t('cli.error.import_shape'));
 		}
 		const mode = options.onDuplicate ?? 'error';
 		if (!['error', 'skip', 'overwrite'].includes(mode)) {
-			throw new Error(`非法 --on-duplicate 值: ${mode}（应为 error / skip / overwrite）`);
+			throw new Error(t('cli.error.on_duplicate', { mode }));
 		}
 		let created = 0;
 		let skipped = 0;
 		let updated = 0;
 		for (const item of data) {
 			if (!item || typeof item.username !== 'string' || typeof item.password !== 'string') {
-				throw new Error('每条记录必须包含字符串字段 username 与 password');
+				throw new Error(t('cli.error.record_shape'));
 			}
 			const role = item.role ?? 'user';
 			assertRole(role);
@@ -621,18 +727,18 @@ const commands = {
 				}
 				updated++;
 			} else {
-				throw new Error(`用户 ${item.username} 已存在（可用 --on-duplicate overwrite 覆盖或 skip 跳过）`);
+				throw new Error(t('cli.error.import_exists', { name: item.username }));
 			}
 		}
-		process.stdout.write(`导入完成：新增 ${created}，更新 ${updated}，跳过 ${skipped}\n`);
+		process.stdout.write(`${t('cli.info.import_done', { created, updated, skipped })}\n`);
 	},
 
 	async 'audit:list'(options, args, store) {
 		const limit = args[0] === undefined ? 50 : Number(args[0]);
-		if (!Number.isInteger(limit) || limit <= 0) throw new Error('limit 必须是正整数');
+		if (!Number.isInteger(limit) || limit <= 0) throw new Error(t('cli.error.limit_positive'));
 		const rows = store.listAuditEvents(limit);
 		if (rows.length === 0) {
-			process.stdout.write('（暂无审计事件）\n');
+			process.stdout.write(`${t('cli.empty.audit')}\n`);
 			return;
 		}
 		process.stdout.write(['id', 'event', 'username', 'package', 'detail', 'created_at'].join('\t') + '\n');
@@ -643,10 +749,204 @@ const commands = {
 		}
 	},
 
+	async 'db:backup'(options, args, store) {
+		const target = args[0];
+		if (!target) throw new Error(t('cli.error.usage_db_backup'));
+		const targetPath = resolve(target);
+		if ((await pathExists(targetPath)) && !options.force) {
+			throw new Error(t('cli.error.backup_exists', { path: targetPath }));
+		}
+		// 先写同目录临时文件再原子改名：--force 覆盖时不会先把旧备份删除，
+		// 失败也会留下旧文件（VACUUM INTO 不允许目标已存在）
+		const tmpPath = `${targetPath}.tmp-${process.pid}-${Date.now()}`;
+		try {
+			store.backupTo(tmpPath);
+			await rm(targetPath, { force: true });
+			await rename(tmpPath, targetPath);
+		} catch (error) {
+			await rm(tmpPath, { force: true });
+			throw error;
+		}
+		process.stdout.write(`${t('cli.info.backup_done', { path: targetPath })}\n`);
+	},
+
+	async 'db:restore'(options, args) {
+		const source = args[0];
+		if (!source) throw new Error(t('cli.error.usage_db_restore'));
+		const sourcePath = resolve(source);
+		if (!(await pathExists(sourcePath))) {
+			throw new Error(t('cli.error.restore_source_missing', { path: sourcePath }));
+		}
+		const targetPath = resolve((options.db ?? DEFAULT_DB).replace(/^file:/, ''));
+		if (targetPath === sourcePath) {
+			throw new Error(t('cli.error.restore_same_path'));
+		}
+		// 先校验备份本身可用：只读连接跑 integrity_check，任何非 ok（含无法解析）都拒绝恢复
+		const probe = new Database(sourcePath, { readonly: true, fileMustExist: true });
+		let integrity;
+		try {
+			integrity = probe.pragma('integrity_check', { simple: true });
+		} catch (error) {
+			integrity = `ERROR: ${error?.message ?? error}`;
+		} finally {
+			probe.close();
+		}
+		if (integrity !== 'ok') {
+			throw new Error(t('cli.error.restore_integrity', { result: String(integrity) }));
+		}
+		// 目标仍有 WAL/SHM 说明服务未正常停止：此时换主库会丢/混数据，一律拒绝
+		const presentSidecars = [];
+		for (const file of [`${targetPath}-wal`, `${targetPath}-shm`]) {
+			if (await pathExists(file)) presentSidecars.push(file);
+		}
+		if (presentSidecars.length > 0) {
+			throw new Error(t('cli.error.restore_active_wal', { files: presentSidecars.join(', ') }));
+		}
+		const targetExists = await pathExists(targetPath);
+		if (targetExists && !options.force) {
+			throw new Error(t('cli.error.restore_target_exists', { path: targetPath }));
+		}
+		// 同目录临时文件 + 原子改名：中途失败不会破坏现有目标库
+		await mkdir(dirname(targetPath), { recursive: true });
+		const tmpPath = `${targetPath}.restore-tmp-${process.pid}-${Date.now()}`;
+		try {
+			await copyFile(sourcePath, tmpPath);
+			if (targetExists) {
+				await rm(targetPath);
+			}
+			await rename(tmpPath, targetPath);
+		} catch (error) {
+			await rm(tmpPath, { force: true });
+			throw error;
+		}
+		process.stdout.write(`${t('cli.info.restore_done', { source: sourcePath, target: targetPath })}\n`);
+	},
+
+	async 'audit:export'(options, args, store) {
+		const format = options.format ?? 'json';
+		if (!['json', 'csv'].includes(format)) {
+			throw new Error(t('cli.error.format_invalid', { format }));
+		}
+		const rows = store.listAllAuditEvents();
+		let text;
+		if (format === 'csv') {
+			const header = ['id', 'event', 'username', 'package', 'detail', 'created_at'];
+			const lines = [header.map(csvCell).join(',')];
+			for (const row of rows) {
+				lines.push(
+					[row.id, row.event, row.username, row.package, row.detail, row.created_at].map(csvCell).join(','),
+				);
+			}
+			text = `${lines.join('\n')}\n`;
+		} else {
+			text = `${JSON.stringify(rows, null, 2)}\n`;
+		}
+		if (options.out) {
+			await writeFile(resolve(options.out), text);
+			process.stderr.write(
+				`${t('cli.info.audit_exported', { count: rows.length, path: options.out, format })}\n`,
+			);
+			return;
+		}
+		process.stdout.write(text);
+	},
+
+	async 'audit:prune'(options, args, store) {
+		const before = options.before;
+		if (!before || !/^\d{4}-\d{2}-\d{2}$/.test(before)) {
+			throw new Error(t('cli.error.usage_audit_prune'));
+		}
+		const deleted = store.deleteAuditEventsBefore(before);
+		process.stdout.write(`${t('cli.info.audit_pruned', { count: deleted, before })}\n`);
+	},
+
+	async 'security:status'(options, args, store) {
+		const rows = store.lockedAccounts();
+		if (rows.length === 0) {
+			process.stdout.write(`${t('cli.empty.security')}\n`);
+			return;
+		}
+		process.stdout.write(['username', 'fails', 'locked_until', 'remaining_min'].join('\t') + '\n');
+		const now = Date.now();
+		for (const row of rows) {
+			const remaining =
+				row.locked_until === null ? '' : String(Math.max(0, Math.ceil((row.locked_until - now) / 60_000)));
+			process.stdout.write(
+				`${row.username}\t${row.fails}\t${row.locked_until === null ? '-' : new Date(row.locked_until).toISOString()}\t${remaining}\n`,
+			);
+		}
+	},
+
+	async 'tokens:list'(options, args, store) {
+		const username = args[0];
+		if (!username) throw new Error(t('cli.error.usage_tokens'));
+		if (!options.storage) throw new Error(t('cli.error.storage_missing'));
+		if (!store.findByUsername(username)) {
+			throw new Error(t('cli.error.user_missing', { name: username }));
+		}
+		const tokens = await readUserTokens(options.storage, username);
+		if (tokens === null) {
+			process.stdout.write(`${t('cli.info.tokens_absent', { name: username })}\n`);
+			return;
+		}
+		if (tokens.length === 0) {
+			process.stdout.write(`${t('cli.info.tokens_empty', { name: username })}\n`);
+			return;
+		}
+		process.stdout.write(`${t('cli.info.tokens_header', { name: username, count: tokens.length })}\n`);
+		tokens.forEach((token, index) => {
+			process.stdout.write(`[${index}] ${JSON.stringify(token)}\n`);
+		});
+	},
+
+	async 'invite:create'(options, args, store) {
+		if (!options.as) throw new Error(t('cli.error.invite_as_missing'));
+		const creator = store.findByUsername(options.as);
+		if (!creator) throw new Error(t('cli.error.user_missing', { name: options.as }));
+		let expiresAt;
+		if (options.expiresIn !== undefined) {
+			const days = Number(options.expiresIn);
+			if (!Number.isFinite(days) || days <= 0) throw new Error(t('cli.error.expires_invalid'));
+			expiresAt = new Date(Date.now() + days * 86_400_000);
+		}
+		const invite = store.createInvite(generateInviteCode(), creator.id, {
+			note: options.note,
+			expiresAt,
+		});
+		process.stdout.write(`${t('cli.info.invite_created', { code: invite.code })}\n`);
+		if (expiresAt) {
+			process.stdout.write(`${t('cli.info.invite_valid_until', { until: expiresAt.toISOString() })}\n`);
+		}
+		process.stdout.write(`${t('cli.info.invite_usage')}\n`);
+	},
+
+	async 'invite:list'(options, args, store) {
+		const rows = store.listInvites();
+		if (rows.length === 0) {
+			process.stdout.write(`${t('cli.empty.invites')}\n`);
+			return;
+		}
+		process.stdout.write(['code', 'note', 'used_at', 'expires_at', 'created_at'].join('\t') + '\n');
+		for (const row of rows) {
+			process.stdout.write(
+				`${row.code}\t${row.note ?? ''}\t${row.used_at ?? '-'}\t${row.expires_at ?? '-'}\t${row.created_at}\n`,
+			);
+		}
+	},
+
+	async 'invite:revoke'(options, args, store) {
+		const code = args[0];
+		if (!code) throw new Error(t('cli.error.invite_code_missing'));
+		if (!store.revokeInvite(code)) {
+			throw new Error(t('cli.error.invite_not_found', { code }));
+		}
+		process.stdout.write(`${t('cli.info.invite_revoked', { code })}\n`);
+	},
+
 	async 'pkg:list'(options, args, store) {
 		const rows = store.listPackageGrants(args[0]);
 		if (rows.length === 0) {
-			process.stdout.write(args[0] ? `（${args[0]} 暂无授权记录）\n` : '（暂无包授权记录）\n');
+			process.stdout.write(`${args[0] ? t('cli.empty.pkg_named', { name: args[0] }) : t('cli.empty.pkg')}\n`);
 			return;
 		}
 		process.stdout.write(['package', 'user', 'group'].join('\t') + '\n');
@@ -658,18 +958,63 @@ const commands = {
 
 async function main() {
 	const options = parseArgs(process.argv.slice(2));
+	// 自定义语言目录：--locale-dir > AUTH_SQLITE_LOCALE_DIR；加载失败直接退出
+	const localeDir = options.localeDir ?? process.env.AUTH_SQLITE_LOCALE_DIR;
+	if (localeDir) {
+		try {
+			loadLocaleDir(localeDir, catalog);
+		} catch (error) {
+			process.stderr.write(`${t('error.locale_dir_invalid', { dir: localeDir, cause: error.message })}\n`);
+			process.exitCode = 1;
+			return;
+		}
+	}
+	// 语言优先级：--locale > AUTH_SQLITE_LOCALE > 默认（zh-CN）
+	t = createTranslator(options.locale ?? process.env.AUTH_SQLITE_LOCALE, catalog);
 	if (options.help || options.positional.length === 0) {
-		process.stdout.write(HELP);
+		process.stdout.write(helpText());
 		return;
 	}
 	const [command, ...args] = options.positional;
 	const handler = commands[command];
 	if (!handler) {
-		process.stderr.write(`未知命令: ${command}\n\n${HELP}`);
+		process.stderr.write(`${t('cli.error.unknown_command', { command })}\n\n${helpText()}`);
 		process.exitCode = 1;
 		return;
 	}
-	const store = new SqliteStore(options.db ?? DEFAULT_DB);
+	const dbUrl = options.db ?? DEFAULT_DB;
+	// db:restore 会整体替换目标库：先用一次性连接完成管理员鉴权并立即关闭
+	// （关闭时 SQLite 回收 -wal/-shm），避免恢复过程中本进程仍持有目标库文件。
+	// 目标尚不存在时没有可校验的账号库，跳过鉴权（恢复等于首次落库）。
+	if (command === 'db:restore') {
+		const rawTarget = resolve(dbUrl.replace(/^file:/, ''));
+		let authStore;
+		let authorized = true;
+		try {
+			if (await pathExists(rawTarget)) {
+				authStore = new SqliteStore(dbUrl);
+				await authorizeAdmin(authStore, options);
+			}
+		} catch (error) {
+			process.stderr.write(`${error?.message ?? error}\n`);
+			process.exitCode = 1;
+			authorized = false;
+		} finally {
+			authStore?.close();
+		}
+		if (!authorized) {
+			return;
+		}
+		// 鉴权连接已关闭（SQLite 回收 -wal/-shm），此时执行替换才安全
+		try {
+			await handler(options, args, undefined);
+		} catch (error) {
+			process.stderr.write(`${error?.message ?? error}\n`);
+			process.exitCode = 1;
+		}
+		return;
+	}
+	const store = new SqliteStore(dbUrl);
 	try {
 		await authorizeAdmin(store, options);
 		await handler(options, args, store);

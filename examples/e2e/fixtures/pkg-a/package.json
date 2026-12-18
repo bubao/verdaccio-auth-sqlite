@@ -1,0 +1,7 @@
+{
+	"name": "vas-e2e-fixture-pkg",
+	"version": "1.0.0",
+	"description": "Local-only fixture package for verdaccio-auth-sqlite E2E; never published upstream",
+	"license": "MIT",
+	"main": "index.js"
+}

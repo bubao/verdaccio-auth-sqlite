@@ -2,13 +2,14 @@
 
 可直接复制改用的部署文件。
 
-| 文件 | 用途 |
-| --- | --- |
-| `config.yaml` | Verdaccio 完整配置示例（含 `auth.auth-sqlite` 段） |
-| `config.docker.yaml` | Docker Compose 专用配置（storage/SQLite 均在 `/verdaccio/storage`） |
-| `Dockerfile` | 基于 `verdaccio/verdaccio:6` 并全局安装本插件 |
-| `docker-compose.yml` | 一键启动模板（端口 4873 + named volume 持久化） |
-| `verdaccio.service` | systemd 单元示例，开机自启 + 崩溃重启 |
+| 文件                 | 用途                                                                  |
+| -------------------- | --------------------------------------------------------------------- |
+| `config.yaml`        | Verdaccio 完整配置示例（含 `auth.auth-sqlite` 段）                    |
+| `config.docker.yaml` | Docker Compose 专用配置（storage/SQLite 均在 `/verdaccio/storage`）   |
+| `Dockerfile`         | 基于 `verdaccio/verdaccio:6` 并全局安装本插件                         |
+| `docker-compose.yml` | 一键启动模板（端口 4873 + named volume 持久化）                       |
+| `verdaccio.service`  | systemd 单元示例，开机自启 + 崩溃重启                                 |
+| `e2e/run.mjs`        | 真实 Verdaccio 端到端冒烟（版本矩阵，详见 `../doc/deployment.md` §4） |
 
 ## 快速上手（源码部署）
 

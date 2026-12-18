@@ -7,14 +7,14 @@
 #
 # SQLite 数据库随 storage 卷持久化；首次启动自动建表，无需任何初始化命令。
 services:
-  verdaccio:
-    build: .
-    container_name: verdaccio
-    ports:
-      - "4873:4873"
-    volumes:
-      - ./config.docker.yaml:/verdaccio/conf/config.yaml:ro
-      - verdaccio-storage:/verdaccio/storage
+    verdaccio:
+        build: .
+        container_name: verdaccio
+        ports:
+            - '4873:4873'
+        volumes:
+            - ./config.docker.yaml:/verdaccio/conf/config.yaml:ro
+            - verdaccio-storage:/verdaccio/storage
 
 volumes:
-  verdaccio-storage:
+    verdaccio-storage:

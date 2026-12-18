@@ -34,7 +34,9 @@ const { values, positionals } = parseArgs({
 });
 
 if (values.help || !values.local) {
-	process.stdout.write(`用法: sync-upstream --local <url> [--upstream <url>] -p <pkg> [-p <pkg>...] [--json] [--fail-on-diff]\n`);
+	process.stdout.write(
+		`用法: sync-upstream --local <url> [--upstream <url>] -p <pkg> [-p <pkg>...] [--json] [--fail-on-diff]\n`,
+	);
 	process.exit(values.help ? 0 : 1);
 }
 
@@ -77,7 +79,10 @@ function compare(localDoc, upstreamDoc) {
 
 const results = [];
 for (const pkg of packages) {
-	const [localDoc, upstreamDoc] = await Promise.all([fetchPackument(values.local, pkg), fetchPackument(values.upstream, pkg)]);
+	const [localDoc, upstreamDoc] = await Promise.all([
+		fetchPackument(values.local, pkg),
+		fetchPackument(values.upstream, pkg),
+	]);
 	const status = compare(localDoc, upstreamDoc);
 	results.push({
 		package: pkg,
@@ -96,7 +101,7 @@ if (values.json) {
 	}
 }
 
-const hasDiff = results.some(row => row.status === 'absent-local' || row.status === 'behind');
+const hasDiff = results.some((row) => row.status === 'absent-local' || row.status === 'behind');
 if (values['fail-on-diff'] && hasDiff) {
 	process.exitCode = 1;
 }

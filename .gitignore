@@ -11,3 +11,11 @@ coverage
 .env
 npm-debug.log*
 .DS_Store
+
+# 本地自定义语言（约定目录 locales/ 的内容不入库；示例与说明见 locales/README.md）
+locales/*.yaml
+locales/*.yml
+locales/*.json
+locales/*.js
+locales/*.cjs
+file::memory:

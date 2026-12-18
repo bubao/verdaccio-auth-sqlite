@@ -24,8 +24,8 @@
                               └──────────┬───────────┘
                                          │ 调用
                               ┌──────────▼───────────┐
-                              │ SqliteStore (db.ts)  │
-                              │ + SCHEMA_SQL(schema) │
+                              │ SqliteStore (db/)    │
+                              │ + SCHEMA_SQL(schema/)│
                               └──────────────────────┘
 ```
 
@@ -36,28 +36,31 @@
 
 | 模块 | 职责 |
 | --- | --- |
-| `src/index.ts` | 包入口，re-export 默认插件类、`PLUGIN_KEY`、`AuthPluginPackage` |
-| `src/plugin.ts` | `AuthSqlitePlugin`：对外回调协议、授权判定、数据库操作编排、日志 |
-| `src/db.ts` | `SqliteStore`：better-sqlite3 连接、全部参数化 SQL 与事务 |
-| `src/schema.ts` | `SCHEMA_SQL`：幂等 DDL，打开数据库时执行（空库自动建表） |
+| `src/index.ts` | 包入口：默认插件类、`PLUGIN_KEY`、i18n 编程式 API |
+| `src/plugin.ts` | `AuthSqlitePlugin`：对外回调协议，委托 `auth/` 服务；挂载管理 API |
+| `src/config.ts` | `createPluginContext()`：配置解析与默认值、语言目录、翻译器 |
+| `src/db/` | `connection.ts`（连接/WAL/DDL/迁移）、`store.ts`（`SqliteStore`：生命周期、查询 mixin、热备）、`queries/`（按领域的参数化 SQL） |
+| `src/schema/` | 幂等 DDL：`tables/*.ts` 建表、`indexes.ts` 索引，由 `index.ts` 拼成 `SCHEMA_SQL`；依赖当前数据的部分唯一索引另置 `PARTIAL_INDEX_SQL`，由 `db/connection.ts` 在合并去重后创建 |
+| `src/auth/` | `createAuthService()` 装配 authenticate / authorize / adduser / changePassword；失败计数与锁定窗口抽到 `lockout.ts`，npm 登录与管理 API 共用 |
+| `src/admin/` | 管理 REST API：框架无关核心 `router.ts` + Express 挂载 `mount.ts` |
+| `src/i18n/` | 消息目录（zh-CN / en-US）：`locales/`、运行时引擎 `core.ts`、目录加载 `loader.ts` |
 | `src/roles.ts` | `admin` / `user` 角色常量与判定（插件与 CLI 共用） |
-| `src/password.ts` | `hashPassword()`：PBKDF2 策略（算法/迭代/盐值语义） |
+| `src/password.ts` | `hashPassword()`：PBKDF2（每账号随机盐 + pepper，迭代可配）；`verifyPassword()`：常量时间校验并兼容历史哈希；`checkPassword()`：结构化策略结果 |
 
-类型定义集中在仓库根的 `types/index.ts`（`AuthSqliteConfig`、`CustomConfig`、
-`AuthPluginPackage`）。构建产物输出到 `lib/`（npm 包仅含 `lib/`）。
+类型定义分三处集中：仓库根的 `types/index.ts`（Verdaccio 配置相关）、
+`src/db/types.ts`（表行与查询入参）、`src/auth/types.ts`（认证服务协议）。
+构建产物输出到 `lib/`（npm 包仅含 `lib/`）。
 
 ## 3. 请求处理流程
 
 ### 3.1 认证 `authenticate`
 
 ```
-username/password
+username/password（外加配置 pepper）
    │
    ▼
-hashPassword(password, password_secret)
-   │
-   ▼
-store.findByCredentials(username, hash)
+store.findByCredentials(username, password, secret)
+   │ 库外 verifyPassword(库内哈希, 明文, pepper)：常量时间比较
    │ 未命中                                        │ 命中
    ▼                                               ▼
 cb(getInternalError('error, try again'), false)   store.groupsOf(user.id)
@@ -71,7 +74,7 @@ cb(getInternalError('error, try again'), false)   store.groupsOf(user.id)
 
 ### 3.2 授权 `allow_access` / `allow_publish` / `allow_unpublish`
 
-三者共用私有方法 `authorize(user, pkg, cb)`：
+三者共用 `auth/authorize.ts` 的授权函数（由 `createAuthorize(options)` 注入依赖）：
 
 ```
 user?.name 为空 ──▶ 拒绝（匿名一律拒绝）
@@ -80,19 +83,20 @@ user?.name 为空 ──▶ 拒绝（匿名一律拒绝）
 store.findByUsername(user.name)          ← 账号必须存在于库中
    │ 不存在
    ▼ 拒绝
-store.isPackageGranted(record, pkg.name)：
-   ├─ packages 表无该包           ──▶ 放行（未登记的包不管控）
-   ├─ packages_access 无记录      ──▶ 放行
-   ├─ 用户直授（user_id 命中）     ──▶ 放行
-   └─ 仅分组授权：group_users 命中  ──▶ 放行；否则拒绝
+store.isPackageGranted(record, pkg.name, defaultPolicy)：
+   ├─ 无命中登记（精确名 / @scope/* 通配） ──▶ 按 default_policy（allow / deny）
+   ├─ 命中登记但 packages_access 无记录 ──▶ 按 default_policy
+   ├─ 任一命中登记存在用户直授（user_id 命中）──▶ 放行
+   └─ 仅分组授权：group_users 命中任一登记 ──▶ 放行；否则拒绝
 ```
 
 ### 3.3 用户管理
 
-- `adduser`：先 `findByUsername` 查重 → `createUser`（PBKDF2 哈希入库，角色
-  固定为 `user`）→ 回调 `(null, true)`（Verdaccio 运行时约定，见 `succeed`）。
+- `adduser`：先 `findByUsername` 查重 → `createUser`（每账号随机盐 + pepper 的
+  PBKDF2 哈希入库，角色固定为 `user`）→ 回调 `(null, [])`（按 `AuthCallback`
+  真实签名回传空数组，见 `succeed`）。
 - `changePassword`：先用旧口令走 `findByCredentials` 校验 → `updatePassword`
-  写新哈希 → 回调 `(null, true)`。
+  写新哈希 → 回调 `(null, [])`。
 
 ## 4. 数据模型要点
 
@@ -104,11 +108,15 @@ users ──< group_users >── groups
 packages ──< packages_access >── users / groups
 ```
 
-- `packages` 中 `name + scope` 唯一；`packages_access` 对
-  `(package_id, user_id)`、`(package_id, group_id)` 分别唯一。
-- 授权判定只读 `packages` 与 `packages_access`（以及 `group_users`），不依赖
-  `group_scopes` 系列表。
-- 完整 DDL 在 `src/schema.ts`，手工初始化脚本见 `scripts/init.sql`。
+- `packages` 中 `name + scope` 唯一，另有 `(name) WHERE scope IS NULL` 部分唯一
+  索引兜住 NULL 语义；`packages_access` 对 `(package_id, user_id)`（仅直授行，
+  `WHERE group_id IS NULL`）、`(package_id, group_id)` 分别唯一。
+- 授权判定只读 `packages`、`packages_access` 与 `group_users`；历史版本遗留的
+  `group_scopes` / `group_scopes_users` 死表在打开时由 `migrate()` 删除。
+- `packages_access.package_id` 是指向 `packages(id)` 的外键且 `ON DELETE CASCADE`；
+  旧库首次打开会重建该表补齐外键并保留既有授权行。
+- 完整 DDL 在 `src/schema/`（表 + 索引），手工初始化脚本见 `scripts/init.sql`
+  （内容 = `SCHEMA_SQL` + `PARTIAL_INDEX_SQL`，与源码同源于构建产物）。
 
 ## 5. 数据访问层选型
 
@@ -118,7 +126,7 @@ packages ──< packages_access >── users / groups
 - **单一事实源**：数据库地址只来自 verdaccio 配置的 `url`，插件启动即打开并
   执行幂等 DDL——没有 `DATABASE_URL`、`.env`、代码生成或独立迁移步骤；
 - **零外部工具**：SQLite 是进程内同步驱动，装完依赖即可用，部署链路最短；
-- **类型集中**：表结构只在 `schema.ts` 的 DDL 中定义，查询集中在 `db.ts`，
+- **类型集中**：表结构只在 `schema/` 的 DDL 中定义，查询集中在 `db/queries/`，
   参数化占位符（`?`）执行避免 SQL 注入；
 - 代价：失去 ORM 级的编译期校验，新增查询需同步维护 `db.test.ts` 集成用例。
 

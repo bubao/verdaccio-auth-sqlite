@@ -1,4 +1,4 @@
-import { ADMIN_ROLES, ROLES, assertRole, isAdminRole } from '../roles';
+import { ADMIN_ROLES, ROLES, isAdminRole } from '../roles';
 
 /** 角色常量与判定（插件与管理命令共用的同一份定义） */
 describe('roles', () => {
@@ -7,14 +7,8 @@ describe('roles', () => {
 		expect(ADMIN_ROLES).toEqual(['admin', 'root']);
 	});
 
-	test('assertRole 接受 admin / user', () => {
-		expect(() => assertRole('admin')).not.toThrow();
-		expect(() => assertRole('user')).not.toThrow();
-	});
-
-	test('assertRole 拒绝非法角色（含历史值 root 不能用于授予）', () => {
-		expect(() => assertRole('root')).toThrow(/非法角色/);
-		expect(() => assertRole('')).toThrow(/非法角色/);
+	test('ROLES 不含历史值 root（只能授予 admin / user）', () => {
+		expect(ROLES).not.toContain('root');
 	});
 
 	test('isAdminRole 兼容历史 root 别名并拒绝空值', () => {

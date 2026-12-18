@@ -1,3 +1,4 @@
+import Database from 'better-sqlite3';
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -26,7 +27,7 @@ function run(args: string[], env: Record<string, string> = {}) {
 }
 
 beforeAll(() => {
-	if (!existsSync(join(ROOT, 'lib', 'src', 'db.js'))) {
+	if (!existsSync(join(ROOT, 'lib', 'src', 'db', 'index.js'))) {
 		spawnSync('pnpm', ['build'], { cwd: ROOT, stdio: 'ignore' });
 	}
 	dir = mkdtempSync(join(tmpdir(), 'auth-sqlite-cli-'));
@@ -59,7 +60,20 @@ describe('user CLI', () => {
 	});
 
 	test('重复用户名被拒绝', () => {
-		const r = run(['add', 'alice', '--db', db, '--password', 'x', '--secret', 's3cret', '--as', 'alice', '--admin-password', 'pw1']);
+		const r = run([
+			'add',
+			'alice',
+			'--db',
+			db,
+			'--password',
+			'x',
+			'--secret',
+			's3cret',
+			'--as',
+			'alice',
+			'--admin-password',
+			'pw1',
+		]);
 		expect(r.status).toBe(1);
 		expect(r.stderr).toContain('已存在');
 	});
@@ -83,7 +97,20 @@ describe('user CLI', () => {
 	});
 
 	test('新增普通用户 bob', () => {
-		const r = run(['add', 'bob', '--db', db, '--password', 'pw2', '--secret', 's3cret', '--as', 'alice', '--admin-password', 'pw1']);
+		const r = run([
+			'add',
+			'bob',
+			'--db',
+			db,
+			'--password',
+			'pw2',
+			'--secret',
+			's3cret',
+			'--as',
+			'alice',
+			'--admin-password',
+			'pw1',
+		]);
 		expect(r.status).toBe(0);
 		expect(r.stdout).toContain('role=user');
 	});
@@ -119,19 +146,58 @@ describe('user CLI', () => {
 	});
 
 	test('passwd 重置后旧口令失效、新口令可用（以管理员 bob 自改并还原）', () => {
-		const reset = run(['passwd', 'bob', '--db', db, '--password', 'pw2-new', '--secret', 's3cret', '--as', 'bob', '--admin-password', 'pw2']);
+		const reset = run([
+			'passwd',
+			'bob',
+			'--db',
+			db,
+			'--password',
+			'pw2-new',
+			'--secret',
+			's3cret',
+			'--as',
+			'bob',
+			'--admin-password',
+			'pw2',
+		]);
 		expect(reset.status).toBe(0);
 		const oldPw = run(['list', '--db', db, '--as', 'bob', '--admin-password', 'pw2']);
 		expect(oldPw.status).toBe(1);
 		const newPw = run(['list', '--db', db, '--as', 'bob', '--admin-password', 'pw2-new']);
 		expect(newPw.status).toBe(0);
 		// 还原，避免影响后续用例
-		const restore = run(['passwd', 'bob', '--db', db, '--password', 'pw2', '--secret', 's3cret', '--as', 'bob', '--admin-password', 'pw2-new']);
+		const restore = run([
+			'passwd',
+			'bob',
+			'--db',
+			db,
+			'--password',
+			'pw2',
+			'--secret',
+			's3cret',
+			'--as',
+			'bob',
+			'--admin-password',
+			'pw2-new',
+		]);
 		expect(restore.status).toBe(0);
 	});
 
 	test('passwd 目标用户不存在时报错', () => {
-		const r = run(['passwd', 'ghost', '--db', db, '--password', 'x', '--secret', 's3cret', '--as', 'bob', '--admin-password', 'pw2']);
+		const r = run([
+			'passwd',
+			'ghost',
+			'--db',
+			db,
+			'--password',
+			'x',
+			'--secret',
+			's3cret',
+			'--as',
+			'bob',
+			'--admin-password',
+			'pw2',
+		]);
 		expect(r.status).toBe(1);
 		expect(r.stderr).toContain('不存在');
 	});
@@ -150,7 +216,17 @@ describe('user CLI', () => {
 		const dup = run(['group:add', 'team-a', '--db', db, '--as', 'bob', '--admin-password', 'pw2']);
 		expect(dup.status).toBe(1);
 		expect(dup.stderr).toContain('已存在');
-		const member = run(['group:add-member', 'team-a', 'alice', '--db', db, '--as', 'bob', '--admin-password', 'pw2']);
+		const member = run([
+			'group:add-member',
+			'team-a',
+			'alice',
+			'--db',
+			db,
+			'--as',
+			'bob',
+			'--admin-password',
+			'pw2',
+		]);
 		expect(member.status).toBe(0);
 		const members = run(['group:members', 'team-a', '--db', db, '--as', 'bob', '--admin-password', 'pw2']);
 		expect(members.status).toBe(0);
@@ -162,7 +238,17 @@ describe('user CLI', () => {
 	test('包授权流：授予用户与分组、明细、撤销', () => {
 		const grantUser = run(['grant', 'pkg-a', 'user:alice', '--db', db, '--as', 'bob', '--admin-password', 'pw2']);
 		expect(grantUser.status).toBe(0);
-		const grantGroup = run(['grant', 'pkg-a', 'group:team-a', '--db', db, '--as', 'bob', '--admin-password', 'pw2']);
+		const grantGroup = run([
+			'grant',
+			'pkg-a',
+			'group:team-a',
+			'--db',
+			db,
+			'--as',
+			'bob',
+			'--admin-password',
+			'pw2',
+		]);
 		expect(grantGroup.status).toBe(0);
 		const listAll = run(['pkg:list', '--db', db, '--as', 'bob', '--admin-password', 'pw2']);
 		expect(listAll.status).toBe(0);
@@ -222,7 +308,11 @@ describe('user CLI', () => {
 		const outFile = join(dir, 'users.json');
 		const r = run(['export', '--db', db, '--out', outFile, '--as', 'bob', '--admin-password', 'pw2']);
 		expect(r.status).toBe(0);
-		const data = JSON.parse(readFileSync(outFile, 'utf8')) as Array<{ username: string; password: string; role: string }>;
+		const data = JSON.parse(readFileSync(outFile, 'utf8')) as Array<{
+			username: string;
+			password: string;
+			role: string;
+		}>;
 		expect(data).toHaveLength(1);
 		expect(data[0]).toMatchObject({ username: 'bob', role: 'admin' });
 		expect(typeof data[0].password).toBe('string');
@@ -259,10 +349,7 @@ describe('user CLI', () => {
 		const storageDir = join(dir, 'storage');
 		mkdirSync(storageDir);
 		const tokenDb = join(storageDir, '.token-db.json');
-		writeFileSync(
-			tokenDb,
-			JSON.stringify({ eve: [{ key: 'k1' }, { key: 'k2' }], bob: [{ key: 'kb' }], dave: [] }),
-		);
+		writeFileSync(tokenDb, JSON.stringify({ eve: [{ key: 'k1' }, { key: 'k2' }], bob: [{ key: 'kb' }], dave: [] }));
 
 		const del = run([
 			'remove',
@@ -318,5 +405,338 @@ describe('user CLI', () => {
 		const r2 = run(['import', bad2, '--db', db, '--as', 'bob', '--admin-password', 'pw2']);
 		expect(r2.status).toBe(1);
 		expect(r2.stderr).toContain('username');
+	});
+
+	// 注意：db 在 beforeAll 中赋值，必须延迟求值
+	const adminArgs = () => ['--db', db, '--as', 'bob', '--admin-password', 'pw2'];
+
+	test('db:backup 生成可查询副本；目标存在时报错，--force 可覆盖', () => {
+		const target = join(dir, 'snapshot.db');
+		const ok = run(['db:backup', target, ...adminArgs()]);
+		expect(ok.status).toBe(0);
+		expect(ok.stdout).toContain('备份完成');
+		const copy = new Database(target, { readonly: true });
+		expect((copy.prepare('SELECT COUNT(*) AS n FROM users').get() as { n: number }).n).toBeGreaterThanOrEqual(1);
+		copy.close();
+
+		const dup = run(['db:backup', target, ...adminArgs()]);
+		expect(dup.status).toBe(1);
+		expect(dup.stderr).toContain('已存在');
+
+		const forced = run(['db:backup', target, '--force', ...adminArgs()]);
+		expect(forced.status).toBe(0);
+
+		const missing = run(['db:backup', '--db', db, '--as', 'bob', '--admin-password', 'pw2']);
+		expect(missing.status).toBe(1);
+		expect(missing.stderr).toContain('用法');
+	});
+
+	test('audit:export 支持 json / csv / --out，且校验 --format', () => {
+		// CLI 本身不写审计，直接造一条事件用于导出验证
+		const rawDb = new Database(db.replace(/^file:/, ''));
+		rawDb.prepare("INSERT INTO audit_events (event, username) VALUES ('auth.success', 'bob')").run();
+		rawDb.close();
+		const json = run(['audit:export', ...adminArgs()]);
+		expect(json.status).toBe(0);
+		const parsed = JSON.parse(json.stdout) as unknown[];
+		expect(Array.isArray(parsed)).toBe(true);
+
+		const csv = run(['audit:export', '--format', 'csv', ...adminArgs()]);
+		expect(csv.status).toBe(0);
+		expect(csv.stdout.split('\n')[0]).toBe('id,event,username,package,detail,created_at');
+
+		const outFile = join(dir, 'audit.csv');
+		const toFile = run(['audit:export', '--format', 'csv', '--out', outFile, ...adminArgs()]);
+		expect(toFile.status).toBe(0);
+		expect(readFileSync(outFile, 'utf8')).toContain('auth.success');
+
+		const bad = run(['audit:export', '--format', 'xml', ...adminArgs()]);
+		expect(bad.status).toBe(1);
+		expect(bad.stderr).toContain('--format');
+	});
+
+	test('audit:prune 校验参数并按日期清理', () => {
+		const noArg = run(['audit:prune', ...adminArgs()]);
+		expect(noArg.status).toBe(1);
+		expect(noArg.stderr).toContain('--before');
+		const badFmt = run(['audit:prune', '--before', '2026/01/01', ...adminArgs()]);
+		expect(badFmt.status).toBe(1);
+		expect(badFmt.stderr).toContain('--before');
+
+		run(['list', ...adminArgs()]); // 确保至少一条事件
+		const purged = run(['audit:prune', '--before', '2099-01-01', ...adminArgs()]);
+		expect(purged.status).toBe(0);
+		expect(purged.stdout).toMatch(/已清理 \d+ 条/);
+		const after = run(['audit:export', ...adminArgs()]);
+		expect(JSON.parse(after.stdout)).toEqual([]);
+	});
+
+	test('security:status：空态与存在失败计数的展示', () => {
+		const empty = run(['security:status', ...adminArgs()]);
+		expect(empty.status).toBe(0);
+		expect(empty.stdout).toContain('无失败计数');
+
+		const rawPath = db.replace(/^file:/, '');
+		const rawDb = new Database(rawPath);
+		rawDb
+			.prepare('INSERT INTO login_attempts (username, fails, locked_until) VALUES (?, ?, ?)')
+			.run('bob', 4, Date.now() + 15 * 60_000);
+		rawDb.close();
+		const nonEmpty = run(['security:status', ...adminArgs()]);
+		expect(nonEmpty.status).toBe(0);
+		expect(nonEmpty.stdout).toContain('bob\t4');
+		expect(nonEmpty.stdout).toContain('remaining_min');
+	});
+
+	test('tokens:list：缺参 / 无记录 / 正常列出', () => {
+		const noStorage = run(['tokens:list', 'bob', ...adminArgs()]);
+		expect(noStorage.status).toBe(1);
+		expect(noStorage.stderr).toContain('--storage');
+
+		const storageDir = join(dir, 'tok-storage');
+		mkdirSync(storageDir);
+		const noFile = run(['tokens:list', 'bob', '--storage', storageDir, ...adminArgs()]);
+		expect(noFile.status).toBe(0);
+		expect(noFile.stdout).toContain('未发现 bob 的 token 记录');
+
+		const tokenDb = join(storageDir, '.token-db.json');
+		writeFileSync(tokenDb, JSON.stringify({ bob: [{ key: 'abc', created: '2026-01-01' }] }));
+		const listed = run(['tokens:list', 'bob', '--storage', storageDir, ...adminArgs()]);
+		expect(listed.status).toBe(0);
+		expect(listed.stdout).toContain('"key":"abc"');
+
+		const broken = join(dir, 'broken-storage');
+		mkdirSync(broken);
+		writeFileSync(join(broken, '.token-db.json'), '{not json');
+		const bad = run(['tokens:list', 'bob', '--storage', broken, ...adminArgs()]);
+		expect(bad.status).toBe(1);
+		expect(bad.stderr).toContain('无法解析');
+	});
+
+	test('invite:create / list / revoke 全流程与参数校验', () => {
+		const noAs = run(['invite:create', '--db', db]);
+		expect(noAs.status).toBe(1);
+		expect(noAs.stderr).toContain('--as');
+
+		const badExpires = run(['invite:create', '--expires-in', 'x', ...adminArgs()]);
+		expect(badExpires.status).toBe(1);
+		expect(badExpires.stderr).toContain('--expires-in');
+
+		const created = run(['invite:create', '--note', 'onboarding', ...adminArgs()]);
+		expect(created.status).toBe(0);
+		const code = (created.stdout.match(/邀请码已创建：(\S+)/) ?? [])[1];
+		expect(code).toBeTruthy();
+
+		const withExpiry = run(['invite:create', '--expires-in', '7', ...adminArgs()]);
+		expect(withExpiry.status).toBe(0);
+		expect(withExpiry.stdout).toContain('有效期至');
+
+		const list = run(['invite:list', ...adminArgs()]);
+		expect(list.status).toBe(0);
+		expect(list.stdout).toContain(code!);
+
+		const revoked = run(['invite:revoke', code!, ...adminArgs()]);
+		expect(revoked.status).toBe(0);
+		const afterList = run(['invite:list', ...adminArgs()]);
+		expect(afterList.stdout).not.toContain(code!);
+
+		const ghost = run(['invite:revoke', 'nope', ...adminArgs()]);
+		expect(ghost.status).toBe(1);
+		expect(ghost.stderr).toContain('不存在');
+	});
+
+	test('CLI 密码策略：AUTH_SQLITE_PASSWORD_* 环境变量对 add/passwd 生效', () => {
+		const weak = run(['add', 'weakling', '--password', 'short', ...adminArgs()], {
+			AUTH_SQLITE_PASSWORD_MIN_LENGTH: '8',
+		});
+		expect(weak.status).toBe(1);
+		expect(weak.stderr).toContain('不符合策略');
+
+		const strong = run(['add', 'strongling', '--password', 'long-enough', ...adminArgs()], {
+			AUTH_SQLITE_PASSWORD_MIN_LENGTH: '8',
+		});
+		expect(strong.status).toBe(0);
+
+		const weakPasswd = run(['passwd', 'strongling', '--password', 'short', ...adminArgs()], {
+			AUTH_SQLITE_PASSWORD_REQUIRE_NUMBER: 'true',
+		});
+		expect(weakPasswd.status).toBe(1);
+		expect(weakPasswd.stderr).toContain('数字');
+
+		// 未设置策略时不受影响
+		const free = run(['add', 'freeuser', '--password', 'x', ...adminArgs()]);
+		expect(free.status).toBe(0);
+	});
+
+	test('--locale-dir：加载自定义语言并按标签渲染；坏目录给出本地化报错', () => {
+		const dir = mkdtempSync(join(tmpdir(), 'auth-sqlite-locale-cli-'));
+		try {
+			writeFileSync(join(dir, 'zz.json'), JSON.stringify({ 'cli.error.limit_positive': 'LIMIT-BAD' }));
+			const ok = run([
+				'audit:list',
+				'abc',
+				'--db',
+				db,
+				'--as',
+				'bob',
+				'--admin-password',
+				'pw2',
+				'--locale',
+				'zz',
+				'--locale-dir',
+				dir,
+			]);
+			expect(ok.status).toBe(1);
+			expect(ok.stderr).toContain('LIMIT-BAD');
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+
+		const bad = run(['--locale-dir', join(dir, 'missing'), 'frobnicate']);
+		expect(bad.status).toBe(1);
+		expect(bad.stderr).toContain('语言目录加载失败');
+	});
+
+	test('user:disable / user:enable：禁用后管理鉴权被拒、展示、恢复与唯一管理员保护', () => {
+		// 独立临时库，避免影响其他用例共享的 db
+		const caseDb = `file:${join(dir, 'disabled-case.db')}`;
+		const admin = ['--db', caseDb, '--as', 'carol', '--admin-password', 'pw1'];
+		const bootstrap = run(['add', 'carol', '--password', 'pw1', '--db', caseDb], { ...SECRET });
+		expect(bootstrap.status).toBe(0);
+		const addDave = run([
+			'add',
+			'dave',
+			'--password',
+			'pw2',
+			'--db',
+			caseDb,
+			'--as',
+			'carol',
+			'--admin-password',
+			'pw1',
+		]);
+		expect(addDave.status).toBe(0);
+		// 提为 admin，确保禁用后命中「已禁用」分支而非「不是管理员」
+		const promote = run(['set-role', 'dave', 'admin', ...admin]);
+		expect(promote.status).toBe(0);
+
+		// 禁用：成功并在 list/get 中体现
+		const dis = run(['user:disable', 'dave', ...admin]);
+		expect(dis.status).toBe(0);
+		expect(dis.stdout).toContain('已禁用');
+		const list = run(['list', ...admin]);
+		expect(list.status).toBe(0);
+		expect(list.stdout).toContain('disabled_at');
+		const daveLine = list.stdout.split('\n').find((line) => line.includes('\tdave\t'));
+		expect(daveLine).toBeTruthy();
+		expect(daveLine!.split('\t')[4]).not.toBe('');
+		const getDisabled = run(['get', 'dave', ...admin]);
+		expect(getDisabled.status).toBe(0);
+		expect(getDisabled.stdout).toMatch(/disabled:\s+\S/);
+		expect(getDisabled.stdout).not.toContain('disabled:  （无）');
+
+		// 被禁用账号即使口令正确也无法执行管理操作
+		const refused = run(['list', '--db', caseDb, '--as', 'dave', '--admin-password', 'pw2']);
+		expect(refused.status).toBe(1);
+		expect(refused.stderr).toContain('已被禁用');
+
+		// 恢复启用后可正常鉴权，展示回到（无）
+		const en = run(['user:enable', 'dave', ...admin]);
+		expect(en.status).toBe(0);
+		expect(en.stdout).toContain('已恢复启用');
+		const restored = run(['list', '--db', caseDb, '--as', 'dave', '--admin-password', 'pw2']);
+		expect(restored.status).toBe(0);
+		const getEnabled = run(['get', 'dave', ...admin]);
+		expect(getEnabled.stdout).toContain('disabled:  （无）');
+
+		// 唯一处于启用状态的管理员不能自禁：先重新禁用 dave，使 carol 成为独苗
+		const reDisable = run(['user:disable', 'dave', ...admin]);
+		expect(reDisable.status).toBe(0);
+		const self = run(['user:disable', 'carol', ...admin]);
+		expect(self.status).toBe(1);
+		expect(self.stderr).toContain('唯一处于启用状态的管理员');
+
+		// 目标不存在时报错
+		const ghost = run(['user:disable', 'ghost', ...admin]);
+		expect(ghost.status).toBe(1);
+		expect(ghost.stderr).toContain('不存在');
+	});
+
+	test('db:restore：完整性校验、恢复落库、覆盖需 --force 与源/目标同源保护', () => {
+		const sourceDb = `file:${join(dir, 'restore-src.db')}`;
+		const targetDb = `file:${join(dir, 'restore-dst.db')}`;
+		const snapshot = join(dir, 'restore-snap.db');
+		const srcAdmin = ['--db', sourceDb, '--as', 'carol', '--admin-password', 'pw1'];
+		expect(run(['add', 'carol', '--password', 'pw1', '--db', sourceDb]).status).toBe(0);
+		expect(run(['add', 'bob', '--password', 'pw2', ...srcAdmin]).status).toBe(0);
+		expect(run(['db:backup', snapshot, ...srcAdmin]).status).toBe(0);
+
+		// 恢复到不存在的目标：成功且数据完整
+		const fresh = run(['db:restore', snapshot, '--db', targetDb]);
+		expect(fresh.status).toBe(0);
+		expect(fresh.stdout).toContain('恢复完成');
+		const restoredList = run(['list', '--db', targetDb, '--as', 'carol', '--admin-password', 'pw1']);
+		expect(restoredList.status).toBe(0);
+		expect(restoredList.stdout).toContain('carol\tadmin');
+		expect(restoredList.stdout).toContain('bob\tuser');
+
+		// 覆盖已存在的目标需要 --force（且仍需管理员鉴权）
+		const noForce = run(['db:restore', snapshot, '--db', targetDb, '--as', 'carol', '--admin-password', 'pw1']);
+		expect(noForce.status).toBe(1);
+		expect(noForce.stderr).toContain('已存在');
+		const forced = run([
+			'db:restore',
+			snapshot,
+			'--db',
+			targetDb,
+			'--force',
+			'--as',
+			'carol',
+			'--admin-password',
+			'pw1',
+		]);
+		expect(forced.status).toBe(0);
+		// 鉴权失败时即使 --force 也不恢复
+		const wrongPw = run([
+			'db:restore',
+			snapshot,
+			'--db',
+			targetDb,
+			'--force',
+			'--as',
+			'carol',
+			'--admin-password',
+			'bad',
+		]);
+		expect(wrongPw.status).toBe(1);
+
+		// 源文件缺失 / 损坏 / 与目标同源
+		const missing = run([
+			'db:restore',
+			join(dir, 'nope.db'),
+			'--db',
+			targetDb,
+			'--force',
+			'--as',
+			'carol',
+			'--admin-password',
+			'pw1',
+		]);
+		expect(missing.status).toBe(1);
+		expect(missing.stderr).toContain('备份文件不存在');
+		writeFileSync(join(dir, 'corrupt.db'), 'not a sqlite database');
+		const corrupt = run([
+			'db:restore',
+			join(dir, 'corrupt.db'),
+			'--db',
+			`file:${join(dir, 'another.db')}`,
+			'--as',
+			'x',
+		]);
+		expect(corrupt.status).toBe(1);
+		expect(corrupt.stderr).toContain('完整性校验');
+		const same = run(['db:restore', snapshot, '--db', snapshot, '--as', 'carol', '--admin-password', 'pw1']);
+		expect(same.status).toBe(1);
+		expect(same.stderr).toContain('同一个文件');
 	});
 });

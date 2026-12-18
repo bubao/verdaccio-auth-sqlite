@@ -1,38 +1,89 @@
 name: ci
 
 on:
-  push:
-    branches: [master]
-  pull_request:
+    # 仅发版 tag 触发：v* 标签推送时跑完整门禁（含真实宿主 e2e）。
+    push:
+        tags: ['v*']
+
+permissions:
+    contents: read
 
 jobs:
-  test:
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        node: ['20', '22', '24']
+    test:
+        runs-on: ubuntu-latest
+        timeout-minutes: 15
+        strategy:
+            fail-fast: false
+            matrix:
+                node: ['20', '22', '24']
 
-    steps:
-      - uses: actions/checkout@v4
+        steps:
+            - uses: actions/checkout@v4
 
-      - uses: pnpm/action-setup@v4
-        with:
-          version: latest
+            # 固定 pnpm 版本（与本机一致），避免 latest 漂移导致 frozen-lockfile 或
+            # allowBuilds 行为变化而只在 CI 暴露。
+            - uses: pnpm/action-setup@v4
+              with:
+                  version: 12.21.0
 
-      - uses: actions/setup-node@v4
-        with:
-          node-version: ${{ matrix.node }}
-          cache: pnpm
+            - uses: actions/setup-node@v4
+              with:
+                  node-version: ${{ matrix.node }}
+                  cache: pnpm
 
-      - name: Install dependencies
-        run: pnpm install --frozen-lockfile
+            - name: Install dependencies
+              run: pnpm install --frozen-lockfile
 
-      - name: Lint
-        run: pnpm lint
+            # 供应链卡口：只审计进入发布产物（lib/ 运行时依赖）的生产依赖；
+            # 仓库 .npmrc 指向 npmmirror，其不提供 audit 端点，故显式走官方源。
+            # 开发链（jest→glob/minimatch）的已知通告不阻断发版，见 doc/benchmarks.md §5。
+            - name: Security audit (prod dependencies)
+              run: pnpm audit --prod --registry=https://registry.npmjs.org
 
-      - name: Test (100% coverage gate)
-        run: pnpm test:coverage
+            - name: Lint
+              run: pnpm lint
 
-      - name: Build
-        run: pnpm build
+            - name: Format check
+              run: pnpm format:check
+
+            - name: Test (100% coverage gate)
+              run: pnpm test:coverage
+
+            - name: Build
+              run: pnpm build
+
+            # 发布内容卡口：npm 包只应包含 lib/ 产物与 README/LICENSE/package.json
+            # 元数据（files: ["lib"]）；出现 src/、测试或脚本即视为回归。
+            - name: Pack check（发布内容仅 lib/）
+              run: |
+                  npm pack --dry-run 2>&1 | grep -E 'npm notice (src/|examples/|scripts/|doc/|tests?/|__tests__/)' && exit 1 || echo 'pack clean: 仅 lib/ 与元数据'
+
+    # 真实宿主冒烟：安装指定版本 Verdaccio + npm CLI 协议 + 管理台静态资源。
+    e2e:
+        runs-on: ubuntu-latest
+        timeout-minutes: 20
+        strategy:
+            fail-fast: false
+            matrix:
+                verdaccio: ['6.11.5', '7.2.0']
+
+        steps:
+            - uses: actions/checkout@v4
+
+            - uses: pnpm/action-setup@v4
+              with:
+                  version: 12.21.0
+
+            - uses: actions/setup-node@v4
+              with:
+                  node-version: '24'
+                  cache: pnpm
+
+            - name: Install dependencies
+              run: pnpm install --frozen-lockfile
+
+            - name: Build
+              run: pnpm build
+
+            - name: E2E（verdaccio ${{ matrix.verdaccio }}）
+              run: node examples/e2e/run.mjs --verdaccio ${{ matrix.verdaccio }}

@@ -11,13 +11,6 @@ export const ADMIN_ROLES: readonly string[] = ['admin', 'root'];
 /** 可授予的角色枚举 */
 export const ROLES: readonly string[] = ['admin', 'user'];
 
-/** 断言角色合法，非法时抛错 */
-export function assertRole(role: string): void {
-	if (!ROLES.includes(role)) {
-		throw new Error(`非法角色 "${role}"（应为 ${ROLES.join(' / ')}）`);
-	}
-}
-
 /** 判断某个角色是否为管理员 */
 export function isAdminRole(role: string | null | undefined): boolean {
 	return typeof role === 'string' && ADMIN_ROLES.includes(role);

@@ -1,2 +1,6 @@
-src/
-.eslintrc
+# 发布收口以 package.json 的 files: ["lib"] 白名单为准（只发 lib/**，
+# 外加 npm 始终包含的 package.json / README / LICENSE）。
+# 此文件是白名单内部的二次排除，防止未来构建产物混入源码或测试。
+lib/**/*.test.js
+lib/**/__tests__/**
+*.tsbuildinfo

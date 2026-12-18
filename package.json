@@ -1,6 +1,6 @@
 {
 	"name": "verdaccio-auth-sqlite",
-	"version": "0.0.2",
+	"version": "0.0.1",
 	"description": "Verdaccio auth plugin backed by SQLite (better-sqlite3)",
 	"main": "lib/src/index.js",
 	"types": "lib/src/index.d.ts",
@@ -16,20 +16,24 @@
 	},
 	"dependencies": {
 		"@verdaccio/commons-api": "10.2.0",
-		"better-sqlite3": "^12.11.1"
+		"better-sqlite3": "^12.11.1",
+		"js-yaml": "^4.3.3"
 	},
 	"devDependencies": {
 		"@eslint/js": "^10.0.1",
 		"@types/better-sqlite3": "^7.6.12",
 		"@types/express": "5.0.6",
 		"@types/jest": "^30.0.0",
+		"@types/js-yaml": "^4.0.9",
 		"@types/node": "^22.20.8",
 		"@typescript-eslint/eslint-plugin": "^8.76.0",
 		"@typescript-eslint/parser": "^8.76.0",
 		"@verdaccio/types": "10.8.0",
 		"eslint": "^10.17.0",
+		"eslint-config-prettier": "^10.2.0",
 		"globals": "^17.15.0",
 		"jest": "^30.5.2",
+		"prettier": "^3.10.3",
 		"ts-jest": "^29.4.15",
 		"typescript": "^6.0.3",
 		"typescript-eslint": "^8.76.0"
@@ -42,13 +46,25 @@
 		"better-sqlite3"
 	],
 	"license": "MIT",
+	"author": "bubao",
+	"packageManager": "pnpm@12.21.0",
+	"repository": {
+		"type": "git",
+		"url": "git+https://github.com/bubao/verdaccio-auth-sqlite.git"
+	},
+	"homepage": "https://github.com/bubao/verdaccio-auth-sqlite#readme",
+	"bugs": {
+		"url": "https://github.com/bubao/verdaccio-auth-sqlite/issues"
+	},
 	"files": [
 		"lib"
 	],
 	"scripts": {
-		"build": "tsc",
+		"build": "node scripts/clean.mjs && tsc -p tsconfig.build.json && node scripts/copy-static.mjs",
 		"test": "jest",
 		"lint": "eslint \"**/*.{js,mjs,ts}\"",
+		"format": "prettier --write \"**/*.{js,mjs,ts,json,jsonc,md,yaml,yml}\"",
+		"format:check": "prettier --check \"**/*.{js,mjs,ts,json,jsonc,md,yaml,yml}\"",
 		"prepare": "pnpm build",
 		"prepack": "pnpm build",
 		"prepublishOnly": "pnpm lint && pnpm test:coverage && pnpm build && npm pack --dry-run",
@@ -58,6 +74,8 @@
 		"user:get": "node scripts/users.mjs get",
 		"user:passwd": "node scripts/users.mjs passwd",
 		"user:set-role": "node scripts/users.mjs set-role",
+		"user:disable": "node scripts/users.mjs user:disable",
+		"user:enable": "node scripts/users.mjs user:enable",
 		"user:remove": "node scripts/users.mjs remove",
 		"group:add": "node scripts/users.mjs group:add",
 		"group:rename": "node scripts/users.mjs group:rename",
@@ -70,7 +88,18 @@
 		"revoke": "node scripts/users.mjs revoke",
 		"pkg:list": "node scripts/users.mjs pkg:list",
 		"audit:list": "node scripts/users.mjs audit:list",
+		"audit:export": "node scripts/users.mjs audit:export",
+		"audit:prune": "node scripts/users.mjs audit:prune",
+		"db:backup": "node scripts/users.mjs db:backup",
+		"db:restore": "node scripts/users.mjs db:restore",
+		"security:status": "node scripts/users.mjs security:status",
+		"tokens:list": "node scripts/users.mjs tokens:list",
+		"invite:create": "node scripts/users.mjs invite:create",
+		"invite:list": "node scripts/users.mjs invite:list",
+		"invite:revoke": "node scripts/users.mjs invite:revoke",
 		"user:export": "node scripts/users.mjs export",
-		"user:import": "node scripts/users.mjs import"
+		"user:import": "node scripts/users.mjs import",
+		"locale:dump": "node scripts/locale.mjs dump",
+		"locale:check": "node scripts/locale.mjs check"
 	}
 }

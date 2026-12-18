@@ -1,0 +1,51 @@
+name: release
+
+on:
+    # CI 不执行 npm 发布：本 workflow 只在打 v* 标签时校验标签版本与 package.json
+    # 一致、复核发布包内容；完整质量门禁（audit/lint/format/覆盖率/build）复用
+    # ci.yml——两者都由 v* 标签触发。npm publish 由维护者在本机手动执行，
+    # 流程见 CONTRIBUTING §6。
+    push:
+        tags: ['v*']
+
+permissions:
+    contents: read
+
+jobs:
+    verify-tag:
+        runs-on: ubuntu-latest
+        timeout-minutes: 10
+        steps:
+            - uses: actions/checkout@v4
+
+            - uses: pnpm/action-setup@v4
+              with:
+                  version: 12.21.0
+
+            - uses: actions/setup-node@v4
+              with:
+                  node-version: '24'
+                  cache: pnpm
+
+            - name: Install dependencies
+              run: pnpm install --frozen-lockfile
+
+            - name: Build
+              run: pnpm build
+
+            # 发布内容卡口：npm 包只应包含 lib/ 产物与 README/LICENSE/package.json
+            # 元数据（files: ["lib"]）；出现 src/、测试或脚本即视为回归。
+            - name: Pack check（发布内容仅 lib/）
+              run: |
+                  npm pack --dry-run 2>&1 | grep -E 'npm notice (src/|examples/|scripts/|doc/|tests?/|__tests__/)' && exit 1 || echo 'pack clean: 仅 lib/ 与元数据'
+
+            # 防止发错版本：标签版本必须与 package.json 一致
+            - name: Tag matches package version
+              run: |
+                  tag_version="${GITHUB_REF_NAME#v}"
+                  pkg_version="$(node -p 'require("./package.json").version')"
+                  if [ "$tag_version" != "$pkg_version" ]; then
+                    echo "::error::tag ${GITHUB_REF_NAME} 与 package.json 版本 ${pkg_version} 不一致"
+                    exit 1
+                  fi
+                  echo "tag v${pkg_version} 与 package.json 一致"
