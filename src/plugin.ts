@@ -212,6 +212,7 @@ export default class AuthSqlitePlugin implements IPluginAuth<CustomConfig>, IPlu
 			allowRegistration: this.allow_registration,
 			maxLoginFailures: this.max_login_failures,
 			lockoutMinutes: this.lockout_minutes,
+			passwordMaxAgeDays: this.password_max_age_days,
 			locale: this.locale,
 			catalog: this.catalog,
 			enabled: this.middleware_enabled,

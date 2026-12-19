@@ -2,7 +2,6 @@ import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
-	allMessages,
 	availableLocales,
 	createMessageCatalog,
 	createTranslator,
@@ -12,7 +11,6 @@ import {
 	interpolate,
 	loadLocaleDir,
 	LOCALES,
-	messagesOf,
 	MESSAGES,
 	normalizeLocale,
 	registerLocale,
@@ -137,30 +135,6 @@ describe('运行时语言注册（可扩展）', () => {
 	test('非法注册抛错：空 tag / 非字符串值', () => {
 		expect(() => registerLocale('', {})).toThrow(/tag must be/);
 		expect(() => registerLocale('bad', { k: 1 as unknown as string })).toThrow(/expected string/);
-	});
-});
-
-describe('messagesOf / allMessages（管理台文案下发）', () => {
-	test('messagesOf 返回指定语言的深拷贝，修改不影响目录', () => {
-		const zh = messagesOf('zh-CN');
-		expect(zh['ui.title']).toBe('auth-sqlite 管理台');
-		delete zh['ui.title'];
-		expect(messagesOf('zh-CN')['ui.title']).toBe('auth-sqlite 管理台');
-	});
-
-	test('messagesOf 未识别语言回落默认；undefined 亦回落默认', () => {
-		expect(messagesOf('klingon')['error.generic']).toBe('出错了，请稍后重试');
-		expect(messagesOf(undefined)['error.generic']).toBe('出错了，请稍后重试');
-	});
-
-	test('allMessages 覆盖全部已注册语言，供前端离线切换', () => {
-		const all = allMessages();
-		expect(Object.keys(all).sort()).toEqual([...availableLocales()].sort());
-		expect(all['zh-CN']['ui.nav.users']).toBe('用户');
-		expect(all['en-US']['ui.nav.users']).toBe('Users');
-		// 每个已注册标签都拿到独立副本
-		all['zh-CN']['ui.title'] = 'changed';
-		expect(allMessages()['zh-CN']['ui.title']).toBe('auth-sqlite 管理台');
 	});
 });
 

@@ -359,10 +359,11 @@ describe('SqliteStore', () => {
 		expect(store.ownedGroupCount(alice.id)).toBe(2);
 	});
 
-	test('deleteUserCascade 清理关联并保留其他用户', () => {
+	test('deleteUserCascade 清理关联并保留其他用户与包登记', () => {
 		const alice = store.createUser({ username: 'alice', password: 'h' });
 		const bob = store.createUser({ username: 'bob', password: 'h' });
-		raw.prepare("INSERT INTO packages (name, owner_id) VALUES ('pkg', ?)").run(alice.id);
+		// 包登记不挂用户；packages 仅 name/scope（旧库的 owner_id/group_id/access 死列已由迁移移除）
+		raw.prepare("INSERT INTO packages (name) VALUES ('pkg')").run();
 		const pkg = raw.prepare("SELECT id FROM packages WHERE name = 'pkg'").get() as { id: number };
 		raw.prepare('INSERT INTO packages_access (package_id, user_id) VALUES (?, ?)').run(pkg.id, alice.id);
 		raw.prepare('INSERT INTO packages_access (package_id, user_id) VALUES (?, ?)').run(pkg.id, bob.id);
@@ -374,7 +375,8 @@ describe('SqliteStore', () => {
 		expect(raw.prepare('SELECT COUNT(*) AS n FROM packages_access WHERE user_id = ?').get(alice.id)).toEqual({
 			n: 0,
 		});
-		expect(raw.prepare('SELECT owner_id FROM packages WHERE id = ?').get(pkg.id)).toEqual({ owner_id: null });
+		// 包记录本身不受删除用户影响（旧版会把该用户的包 owner_id 置空，列已删除）
+		expect(raw.prepare('SELECT COUNT(*) AS n FROM packages WHERE id = ?').get(pkg.id)).toEqual({ n: 1 });
 		expect(raw.prepare('SELECT COUNT(*) AS n FROM packages_access').get()).toEqual({ n: 1 });
 	});
 
@@ -556,6 +558,24 @@ describe('SqliteStore', () => {
 		expect(store.countEnabledAdmins()).toBe(1);
 	});
 
+	test('isLastEnabledAdmin：唯一启用管理员（含 root）判定，已禁用不占名额', () => {
+		const root = store.createUser({ username: 'root', password: 'h', role: 'root' });
+		expect(store.isLastEnabledAdmin(store.findByUsername('root')!)).toBe(true);
+
+		const alice = store.createUser({ username: 'alice', password: 'h', role: 'admin' });
+		expect(store.isLastEnabledAdmin(store.findByUsername('root')!)).toBe(false);
+		expect(store.isLastEnabledAdmin(store.findByUsername('alice')!)).toBe(false);
+
+		// 普通用户永远不算「最后一名管理员」
+		store.createUser({ username: 'bob', password: 'h' });
+		expect(store.isLastEnabledAdmin(store.findByUsername('bob')!)).toBe(false);
+
+		// 已禁用的管理员被降级 / 删除不应再触发保护
+		store.setDisabled(root.id, new Date().toISOString());
+		expect(store.isLastEnabledAdmin(store.findByUsername('root')!)).toBe(false);
+		expect(alice.id).toBeGreaterThan(0);
+	});
+
 	test('旧库缺 disabled_at 列时自动补列且幂等', () => {
 		raw.close();
 		const legacyPath = join(dir, 'legacy-disabled.db');
@@ -607,15 +627,15 @@ describe('SqliteStore', () => {
 		}
 	});
 
-	test('listAllAuditEvents / deleteAuditEventsBefore：升序导出与按日清理', () => {
+	test('listRecentAuditEvents / deleteAuditEventsBefore：升序导出与按日清理', () => {
 		store.recordAuditEvent('old.event', { username: 'alice' });
 		store.recordAuditEvent('new.event', { username: 'bob' });
 		raw.prepare("UPDATE audit_events SET created_at = '2020-06-01 10:00:00' WHERE event = 'old.event'").run();
-		expect(store.listAllAuditEvents().map((row) => row.event)).toEqual(['old.event', 'new.event']);
+		expect(store.listRecentAuditEvents(50).map((row) => row.event)).toEqual(['old.event', 'new.event']);
 
 		const deleted = store.deleteAuditEventsBefore('2021-01-01');
 		expect(deleted).toBe(1);
-		expect(store.listAllAuditEvents().map((row) => row.event)).toEqual(['new.event']);
+		expect(store.listRecentAuditEvents(50).map((row) => row.event)).toEqual(['new.event']);
 		// 幂等：再清一次不再删
 		expect(store.deleteAuditEventsBefore('2021-01-01')).toBe(0);
 		// 当天记录保留（边界语义：删除早于该日 00:00 的）
@@ -623,7 +643,16 @@ describe('SqliteStore', () => {
 		raw.prepare("UPDATE audit_events SET created_at = date('now') || ' 12:00:00' WHERE event = 'edge.event'").run();
 		const today = new Date().toISOString().slice(0, 10);
 		expect(store.deleteAuditEventsBefore(today)).toBe(0);
-		expect(store.listAllAuditEvents().some((row) => row.event === 'edge.event')).toBe(true);
+		expect(store.listRecentAuditEvents(50).some((row) => row.event === 'edge.event')).toBe(true);
+	});
+
+	test('listRecentAuditEvents 只取最近 N 条并保持升序（上限由 SQL 保证）', () => {
+		store.recordAuditEvent('e1');
+		store.recordAuditEvent('e2');
+		store.recordAuditEvent('e3');
+		const rows = store.listRecentAuditEvents(2);
+		expect(rows.map((row) => row.event)).toEqual(['e2', 'e3']);
+		expect(store.listRecentAuditEvents(0)).toEqual([]);
 	});
 
 	test('lockedAccounts：失败计数与锁定中账号', () => {
@@ -696,5 +725,23 @@ describe('SqliteStore', () => {
 		store.createInvite('by-alice', alice.id);
 		store.deleteUserCascade(alice.id);
 		expect(store.getInvite('by-alice')).toBeNull();
+	});
+
+	test('withTransaction 整批提交；fn 抛错则整体回滚', () => {
+		store.withTransaction(() => {
+			store.createUser({ username: 'alice', password: 'h1', role: 'user' });
+			store.createUser({ username: 'bob', password: 'h2', role: 'user' });
+		});
+		expect(store.countUsers()).toBe(2);
+
+		expect(() =>
+			store.withTransaction(() => {
+				store.createUser({ username: 'carol', password: 'h3', role: 'user' });
+				throw new Error('boom');
+			}),
+		).toThrow('boom');
+		// carol 所在批次整体回滚，不留半套写入
+		expect(store.countUsers()).toBe(2);
+		expect(store.findByUsername('carol')).toBeNull();
 	});
 });

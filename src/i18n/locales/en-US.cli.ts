@@ -18,6 +18,10 @@ export const CLI = {
 	'cli.error.admin_disabled': 'admin {username} is disabled and cannot run admin operations',
 	'cli.warn.plain_secret':
 		'[warn] no --secret / AUTH_SQLITE_PASSWORD_SECRET provided; hashing falls back to per-account random salt only',
+	'cli.warn.argv_password':
+		'[warn] --password / --admin-password shows up in the process list and shell history; prefer interactive input',
+	'cli.warn.audit_limit_clamped':
+		'[warn] audit read cap is {max} rows; the excess was ignored (requested {requested})',
 	'cli.prompt.admin_password': 'Enter admin password for {username}: ',
 	'cli.error.password_unreadable': 'cannot read password: run in an interactive terminal or pass --password',
 	'cli.prompt.new_password': 'Enter new password: ',
@@ -73,6 +77,8 @@ export const CLI = {
 	'cli.error.on_duplicate': 'invalid --on-duplicate value: {mode} (expected error / skip / overwrite)',
 	'cli.error.record_shape': 'each record must contain string fields username and password',
 	'cli.error.import_exists': 'user {name} already exists (use --on-duplicate overwrite or skip)',
+	'cli.error.import_plaintext':
+		'user {name} has a non-hash password and was rejected: import only accepts v1$... or 128-char hex hashes (create plaintext accounts with user:add)',
 	'cli.info.import_done': 'import finished: created {created}, updated {updated}, skipped {skipped}',
 	'cli.error.limit_positive': 'limit must be a positive integer',
 	'cli.empty.audit': '(no audit events)',

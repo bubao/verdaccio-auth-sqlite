@@ -1,9 +1,13 @@
 /** 唯一约束与范围查询索引（与建表语句分离，便于整体审阅） */
+export const GROUP_USERS_GROUP_ID_INDEX_SQL =
+	'CREATE INDEX IF NOT EXISTS "group_users_group_id_key" ON "group_users"("group_id")';
+
 export const INDEX_SQL = `
 CREATE INDEX IF NOT EXISTS "audit_events_created_at_key" ON "audit_events"("created_at");
 CREATE UNIQUE INDEX IF NOT EXISTS "groups_name_key" ON "groups"("name");
 CREATE UNIQUE INDEX IF NOT EXISTS "users_username_key" ON "users"("username");
 CREATE UNIQUE INDEX IF NOT EXISTS "group_users_user_id_group_id_key" ON "group_users"("user_id", "group_id");
+${GROUP_USERS_GROUP_ID_INDEX_SQL};
 CREATE UNIQUE INDEX IF NOT EXISTS "packages_name_scope_key" ON "packages"("name", "scope");
 CREATE UNIQUE INDEX IF NOT EXISTS "packages_access_package_id_group_id_key" ON "packages_access"("package_id", "group_id");`;
 

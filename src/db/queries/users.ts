@@ -1,6 +1,7 @@
 import type Database from 'better-sqlite3';
 import type { CreateUserInput, UserListItem, UserRow } from '../types';
 import { verifyPassword } from '../../password';
+import { isAdminRole } from '../../roles';
 
 /** 用户域查询：账号读写、角色统计、所属分组与级联删除。 */
 export interface UserQueries {
@@ -15,6 +16,13 @@ export interface UserQueries {
 	countAdmins(): number;
 	/** 启用状态的管理员数量（role 为 admin/root 且未禁用），禁用保护用 */
 	countEnabledAdmins(): number;
+	/**
+	 * 该账号是否为「唯一处于启用状态的管理员」。
+	 *
+	 * 降级 / 删除 / 禁用三处保护共用同一判定，避免 REST 与 CLI 各自实现导致口径漂移
+	 * （历史上降级/删除漏判 root、且按含禁用的 countAdmins 计数）。
+	 */
+	isLastEnabledAdmin(record: UserRow): boolean;
 	setDisabled(id: number, value: string | null): void;
 	groupsOf(userId: number): string[];
 	deleteUserCascade(userId: number): void;
@@ -55,8 +63,12 @@ export function createUserQueries(db: Database.Database): UserQueries {
 		 */
 		createUser(input) {
 			const role = input.role ?? 'user';
+			// 显式写入 password_changed_at：旧库经迁移补列后默认值是 1970（见 connection.ts），
+			// 依赖 schema 默认 CURRENT_TIMESTAMP 会让迁移库上的新账号一出生就「口令过期」
 			return db
-				.prepare('INSERT INTO users (username, password, role) VALUES (?, ?, ?) RETURNING *')
+				.prepare(
+					'INSERT INTO users (username, password, role, password_changed_at) VALUES (?, ?, ?, CURRENT_TIMESTAMP) RETURNING *',
+				)
 				.get(input.username, input.password, role) as UserRow;
 		},
 
@@ -118,6 +130,25 @@ export function createUserQueries(db: Database.Database): UserQueries {
 		},
 
 		/**
+		 * 是否为「唯一处于启用状态的管理员」：角色含 root，且自身必须在启用中
+		 * （已禁用的管理员被降级/删除不应再触发保护）。
+		 */
+		isLastEnabledAdmin(record) {
+			if (!isAdminRole(record.role) || record.disabled_at != null) {
+				return false;
+			}
+			return (
+				(
+					db
+						.prepare(
+							"SELECT COUNT(*) AS n FROM users WHERE role IN ('admin', 'root') AND disabled_at IS NULL",
+						)
+						.get() as { n: number }
+				).n <= 1
+			);
+		},
+
+		/**
 		 * 设置 / 清除账号禁用标记。
 		 * @param id 用户 ID
 		 * @param value 禁用时间戳（ISO）；null 表示恢复启用
@@ -141,8 +172,8 @@ export function createUserQueries(db: Database.Database): UserQueries {
 
 		/**
 		 * 删除用户并清理其关联数据（事务）：
-		 * login_attempts / packages_access / group_users 中该用户的记录、
-		 * packages 上其 owner_id 置空，最后删除用户本身。
+		 * login_attempts / packages_access / group_users 中该用户的记录，
+		 * 最后删除用户本身。包归属不再挂在 users 上，无需（也不允许）置空列。
 		 */
 		deleteUserCascade(userId) {
 			const cleanup = db.transaction((id: number) => {
@@ -154,7 +185,6 @@ export function createUserQueries(db: Database.Database): UserQueries {
 				db.prepare('DELETE FROM invites WHERE created_by = ?').run(id);
 				db.prepare('DELETE FROM packages_access WHERE user_id = ?').run(id);
 				db.prepare('DELETE FROM group_users WHERE user_id = ?').run(id);
-				db.prepare('UPDATE packages SET owner_id = NULL WHERE owner_id = ?').run(id);
 				db.prepare('DELETE FROM users WHERE id = ?').run(id);
 			});
 			cleanup(userId);

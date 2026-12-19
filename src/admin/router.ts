@@ -5,7 +5,10 @@ import { hashPassword, checkPassword, PasswordPolicy } from '../password';
 import { describePasswordIssues } from '../password/issues';
 import { Messages, Translator } from '../i18n';
 import { resolveGrantTarget } from '../grants';
+import { isAdminRole } from '../roles';
+import { AUDIT_QUERY_MAX_ROWS } from '../constants';
 import { clearStaleAttempt, isAccountLocked, recordFailedAttempt } from '../auth/lockout';
+import { consumeDummyVerification, resolveAccountBlock } from '../auth/shared';
 
 /**
  * 管理台 REST API（供插件自带的浏览器管理台 SPA 调用）。
@@ -31,6 +34,8 @@ export interface AdminRouterDeps {
 	maxLoginFailures: number;
 	/** 锁定时长（分钟） */
 	lockoutMinutes: number;
+	/** 口令最大有效期（天）；与认证侧共用同一配置 */
+	passwordMaxAgeDays: number;
 	passwordPolicy: PasswordPolicy;
 	allowRegistration: boolean;
 	locale: string;
@@ -128,6 +133,29 @@ function csvCell(value: unknown): string {
 	return /[",\n\r]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
 }
 
+/**
+ * SQLite 约束冲突（UNIQUE / PRIMARY KEY / FOREIGN KEY）判定。
+ * 管理端多处「先查后写」，并发请求仍可能在 INSERT 时撞库，需就地映射为 409。
+ */
+function isConstraintError(error: unknown): boolean {
+	return error instanceof Error && /constraint/i.test(error.message);
+}
+
+/**
+ * 解析审计查询的 limit：必须是正整数，超上限时钳到 {@link AUDIT_QUERY_MAX_ROWS}
+ * 并记 warn（导出上限由 SQL 保证，形同虚设的「全表加载再截断」已移除）。
+ */
+function parseAuditLimit(deps: AdminRouterDeps, raw: string): { value: number } | { response: AdminResponse } {
+	if (!/^\d+$/.test(raw) || Number(raw) <= 0) {
+		return { response: fail(400, 'limit_positive', deps.t('ui.error.limit_positive')) };
+	}
+	const requested = Number(raw);
+	if (requested > AUDIT_QUERY_MAX_ROWS) {
+		deps.logger.warn({ requested, max: AUDIT_QUERY_MAX_ROWS }, '[auth-sqlite] admin api audit limit clamped');
+	}
+	return { value: Math.min(requested, AUDIT_QUERY_MAX_ROWS) };
+}
+
 // ---------------------------------------------------------------- 管理员鉴权
 
 interface AdminCheckResult {
@@ -154,6 +182,23 @@ function checkAdmin(deps: AdminRouterDeps, req: AdminRequest): AdminCheckResult 
 	const forbiddenRole = (): AdminResponse => fail(403, 'forbidden_role', deps.t('ui.error.forbidden_role'));
 	// 被禁用账号：身份可信但行为受限，统一 403（remote_user 路径令牌已验，Basic 路径口令已验）
 	const disabledAccount = (): AdminResponse => fail(403, 'account_disabled', deps.t('ui.error.account_disabled'));
+	// 状态门禁与 npm 登录 / 包级授权同口径（resolveAccountBlock）：
+	// - 锁定中按 401 处理，与「凭据错误」不可区分，不泄露账号状态；
+	// - 口令过期为 403 password_expired，提示管理员先改密（改密走 user:passwd 应急通道）。
+	const blockedState = (record: UserRow): AdminResponse | null => {
+		if (isAccountLocked(deps.store.getLoginAttempt(record.username))) {
+			deps.logger.warn({ username: record.username }, '[auth-sqlite] admin api state locked');
+			return unauthorized();
+		}
+		const reason = resolveAccountBlock(record, deps.passwordMaxAgeDays);
+		if (reason === 'disabled') {
+			return disabledAccount();
+		}
+		if (reason === 'expired') {
+			return fail(403, 'password_expired', deps.t('ui.error.password_expired'));
+		}
+		return null;
+	};
 
 	// --- 来源 1：宿主认证层已验过的身份 ---
 	const remoteName = typeof req.remoteUser?.name === 'string' ? req.remoteUser.name : '';
@@ -169,11 +214,12 @@ function checkAdmin(deps: AdminRouterDeps, req: AdminRequest): AdminCheckResult 
 			// 令牌有效但本地无账号（可能已被删除）：与凭据错误同口径，不区分对待
 			return { response: unauthorized() };
 		}
-		if (record.role !== 'admin' && record.role !== 'root') {
+		if (!isAdminRole(record.role)) {
 			return { response: forbiddenRole() };
 		}
-		if (record.disabled_at != null) {
-			return { response: disabledAccount() };
+		const blocked = blockedState(record);
+		if (blocked) {
+			return { response: blocked };
 		}
 		return { actor: { id: record.id, username: record.username } };
 	}
@@ -196,18 +242,26 @@ function checkAdmin(deps: AdminRouterDeps, req: AdminRequest): AdminCheckResult 
 	const password = decoded.slice(sep + 1);
 	let record: UserRow | null;
 	try {
-		// 与 npm 登录同一套失败计数 / 锁定窗口，防止管理口被排除在防爆破之外
-		const attempt = deps.store.getLoginAttempt(username);
+		// 与 npm 登录同一套失败计数 / 锁定窗口，防止管理口被排除在防爆破之外。
+		// 先确认账号存在再计数：否则可对任意不存在的用户名刷失败数，用锁定窗口探测用户名。
+		const known = deps.store.findByUsername(username) !== null;
+		// 仅对存在的账号取计数：不存在的用户名永远拿不到 attempt，也就无法被写入失败数
+		const attempt = known ? deps.store.getLoginAttempt(username) : null;
 		if (isAccountLocked(attempt)) {
 			deps.logger.warn({ username }, '[auth-sqlite] admin api auth locked');
 			return { response: unauthorized() };
 		}
 		record = deps.store.findByCredentials(username, password, deps.passwordSecret);
 		if (!record) {
-			recordFailedAttempt(deps.store, username, attempt, {
-				maxLoginFailures: deps.maxLoginFailures,
-				lockoutMinutes: deps.lockoutMinutes,
-			});
+			if (known) {
+				recordFailedAttempt(deps.store, username, attempt, {
+					maxLoginFailures: deps.maxLoginFailures,
+					lockoutMinutes: deps.lockoutMinutes,
+				});
+			} else {
+				// 等成本假校验：与 npm authenticate 同口径，消除「账号存在与否」的耗时差异
+				consumeDummyVerification(deps.passwordSecret, deps.passwordIterations, password);
+			}
 			return { response: unauthorized() };
 		}
 		clearStaleAttempt(deps.store, username, attempt);
@@ -215,11 +269,12 @@ function checkAdmin(deps: AdminRouterDeps, req: AdminRequest): AdminCheckResult 
 		deps.logger.error({ err: error, username }, '[auth-sqlite] admin api auth lookup failed');
 		return { response: fail(500, 'generic', deps.t('ui.error.generic')) };
 	}
-	if (record.role !== 'admin' && record.role !== 'root') {
+	if (!isAdminRole(record.role)) {
 		return { response: forbiddenRole() };
 	}
-	if (record.disabled_at != null) {
-		return { response: disabledAccount() };
+	const blockedAfterAuth = blockedState(record);
+	if (blockedAfterAuth) {
+		return { response: blockedAfterAuth };
 	}
 	return { actor: { id: record.id, username: record.username } };
 }
@@ -301,11 +356,20 @@ export function createAdminRouter(deps: AdminRouterDeps): { handle: (req: AdminR
 		if (deps.store.findByUsername(username)) {
 			return fail(409, 'conflict', deps.t('ui.error.conflict', { what: username }));
 		}
-		const user = deps.store.createUser({
-			username,
-			password: hashPassword(password, deps.passwordSecret, deps.passwordIterations),
-			role,
-		});
+		let user: UserRow;
+		try {
+			user = deps.store.createUser({
+				username,
+				password: hashPassword(password, deps.passwordSecret, deps.passwordIterations),
+				role,
+			});
+		} catch (error) {
+			// 并发同名注册绕过上面的存在性检查时，唯一索引仍会拦下
+			if (isConstraintError(error)) {
+				return fail(409, 'conflict', deps.t('ui.error.conflict', { what: username }));
+			}
+			throw error;
+		}
 		deps.audit('admin.user.created', { username, detail: { role: user.role } });
 		// 响应与 GET /api/users 同口径，只回传非敏感字段，避免带出口令哈希
 		return created({
@@ -357,7 +421,7 @@ export function createAdminRouter(deps: AdminRouterDeps): { handle: (req: AdminR
 		if (!record) {
 			return fail(404, 'not_found', deps.t('ui.error.not_found', { what: req.params.username }));
 		}
-		if (role !== 'admin' && record.role === 'admin' && deps.store.countAdmins() <= 1) {
+		if (role !== 'admin' && deps.store.isLastEnabledAdmin(record)) {
 			return fail(400, 'last_admin', deps.t('ui.error.last_admin'));
 		}
 		deps.store.updateRole(record.id, role);
@@ -374,7 +438,7 @@ export function createAdminRouter(deps: AdminRouterDeps): { handle: (req: AdminR
 			}
 			if (disabled) {
 				// 与降级/删除同族的保护：不允许把「启用中的管理员」清零，否则无人可救回
-				if ((record.role === 'admin' || record.role === 'root') && deps.store.countEnabledAdmins() <= 1) {
+				if (deps.store.isLastEnabledAdmin(record)) {
 					return fail(400, 'last_admin_disable', deps.t('ui.error.last_admin_disable'));
 				}
 				const disabledAt = new Date().toISOString();
@@ -395,7 +459,7 @@ export function createAdminRouter(deps: AdminRouterDeps): { handle: (req: AdminR
 		if (!record) {
 			return fail(404, 'not_found', deps.t('ui.error.not_found', { what: req.params.username }));
 		}
-		if (record.role === 'admin' && deps.store.countAdmins() <= 1) {
+		if (deps.store.isLastEnabledAdmin(record)) {
 			return fail(400, 'last_admin', deps.t('ui.error.last_admin'));
 		}
 		const owned = deps.store.ownedGroupCount(record.id);
@@ -429,7 +493,15 @@ export function createAdminRouter(deps: AdminRouterDeps): { handle: (req: AdminR
 		if (deps.store.findGroupByName(name)) {
 			return fail(409, 'conflict', deps.t('ui.error.conflict', { what: name }));
 		}
-		const group = deps.store.createGroup(name, req.actor.id);
+		let group: ReturnType<SqliteStore['createGroup']>;
+		try {
+			group = deps.store.createGroup(name, req.actor.id);
+		} catch (error) {
+			if (isConstraintError(error)) {
+				return fail(409, 'conflict', deps.t('ui.error.conflict', { what: name }));
+			}
+			throw error;
+		}
 		deps.audit('admin.group.created', { detail: { group: name, owner: req.actor.username } });
 		return created({ ...group, disabled: Boolean(group.disabled), members: [] });
 	});
@@ -449,7 +521,15 @@ export function createAdminRouter(deps: AdminRouterDeps): { handle: (req: AdminR
 		if (nextName !== group.name && deps.store.findGroupByName(nextName)) {
 			return fail(409, 'conflict', deps.t('ui.error.conflict', { what: nextName }));
 		}
-		deps.store.renameGroup(group.id, nextName);
+		try {
+			deps.store.renameGroup(group.id, nextName);
+		} catch (error) {
+			// 并发改名撞同名唯一索引
+			if (isConstraintError(error)) {
+				return fail(409, 'conflict', deps.t('ui.error.conflict', { what: nextName }));
+			}
+			throw error;
+		}
 		deps.audit('admin.group.renamed', { detail: { from: group.name, to: nextName } });
 		return ok({ name: nextName });
 	});
@@ -483,7 +563,7 @@ export function createAdminRouter(deps: AdminRouterDeps): { handle: (req: AdminR
 		try {
 			deps.store.addGroupMember(group.id, user.id);
 		} catch (error) {
-			if (error instanceof Error && /constraint/i.test(error.message)) {
+			if (isConstraintError(error)) {
 				return fail(409, 'conflict', deps.t('ui.error.conflict', { what: username }));
 			}
 			throw error;
@@ -526,10 +606,18 @@ export function createAdminRouter(deps: AdminRouterDeps): { handle: (req: AdminR
 			return fail(resolved.status, resolved.code, resolved.message);
 		}
 		const packageId = deps.store.registerPackage(packageName);
-		if ('userId' in resolved) {
-			deps.store.grantPackageToUser(packageId, resolved.userId);
-		} else {
-			deps.store.grantPackageToGroup(packageId, resolved.groupId);
+		try {
+			if ('userId' in resolved) {
+				deps.store.grantPackageToUser(packageId, resolved.userId);
+			} else {
+				deps.store.grantPackageToGroup(packageId, resolved.groupId);
+			}
+		} catch (error) {
+			// 并发重复授权撞 (package_id, user_id) / (package_id, group_id) 唯一索引
+			if (isConstraintError(error)) {
+				return fail(409, 'conflict', deps.t('ui.error.conflict', { what: spec }));
+			}
+			throw error;
 		}
 		deps.audit('admin.grant.added', { packageName, detail: { target: spec } });
 		return ok({ package: packageName, target: spec });
@@ -598,11 +686,12 @@ export function createAdminRouter(deps: AdminRouterDeps): { handle: (req: AdminR
 
 	// ---- 审计 ----
 	add('GET', '/api/audit', (req) => {
-		const limitRaw = req.query.limit ?? '50';
-		if (!/^\d+$/.test(limitRaw) || Number(limitRaw) <= 0) {
-			return fail(400, 'limit_positive', deps.t('ui.error.limit_positive'));
+		const parsed = parseAuditLimit(deps, req.query.limit ?? '50');
+		if ('response' in parsed) {
+			return parsed.response;
 		}
-		return ok(deps.store.listAuditEvents(Number(limitRaw)));
+		// 上限截断而非报错：调用方（管理台）只关心「最近的若干条」
+		return ok(deps.store.listAuditEvents(parsed.value));
 	});
 
 	add('GET', '/api/audit/export', (req) => {
@@ -610,7 +699,12 @@ export function createAdminRouter(deps: AdminRouterDeps): { handle: (req: AdminR
 		if (format !== 'json' && format !== 'csv') {
 			return fail(400, 'format_invalid', deps.t('ui.error.format_invalid', { format }));
 		}
-		const events = deps.store.listAllAuditEvents();
+		const parsed = parseAuditLimit(deps, req.query.limit ?? String(AUDIT_QUERY_MAX_ROWS));
+		if ('response' in parsed) {
+			return parsed.response;
+		}
+		// SQL 层直接取「最近 limit 条」（倒序取、翻回升序），不再全表加载后切片
+		const events = deps.store.listRecentAuditEvents(parsed.value);
 		if (format === 'csv') {
 			const header = ['id', 'event', 'username', 'package', 'detail', 'created_at'];
 			const lines = events.map((row) =>

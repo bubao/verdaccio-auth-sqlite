@@ -3,9 +3,9 @@ import { INVITES_TABLE_SQL } from './tables/invites';
 import { PACKAGES_TABLE_SQL } from './tables/packages';
 import { SECURITY_TABLE_SQL } from './tables/security';
 import { USERS_TABLE_SQL } from './tables/users';
-import { INDEX_SQL, PARTIAL_INDEX_SQL } from './indexes';
+import { INDEX_SQL } from './indexes';
 
-export { INDEX_SQL, PARTIAL_INDEX_SQL };
+export { INDEX_SQL, PARTIAL_INDEX_SQL, GROUP_USERS_GROUP_ID_INDEX_SQL } from './indexes';
 
 /**
  * SQLite 结构定义（幂等 DDL）。

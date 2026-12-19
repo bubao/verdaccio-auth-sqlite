@@ -2,6 +2,7 @@ import {
 	ADMIN_ROW,
 	adminHeader,
 	api,
+	logger,
 	makeRequest,
 	setupRouter,
 	type AdminRouter,
@@ -90,6 +91,32 @@ describe('管理 REST API：包授权', () => {
 		const res = router.handle(api('PUT', '/api/grants', { package: 'pkg', target: 'group:team-a' }));
 		expect(res.status).toBe(200);
 		expect(store.grantPackageToGroup).toHaveBeenCalledWith(5, 3);
+	});
+
+	test('PUT /api/grants 并发重复授权撞唯一索引 → 409', () => {
+		store.findByUsername.mockReturnValue({ ...ADMIN_ROW, id: 2, username: 'alice' });
+		store.registerPackage.mockReturnValue(5);
+		store.grantPackageToUser.mockImplementation(() => {
+			throw new Error('UNIQUE constraint failed: packages_access.package_id');
+		});
+		const res = router.handle(api('PUT', '/api/grants', { package: 'pkg', target: 'user:alice' }));
+		expect(res.status).toBe(409);
+		expect((res.body as { error: { code: string } }).error.code).toBe('conflict');
+	});
+
+	test('PUT /api/grants 存储层抛非约束错误 → 上抛由 runHandler 兜底为 500', () => {
+		store.findByUsername.mockReturnValue({ ...ADMIN_ROW, id: 2, username: 'alice' });
+		store.registerPackage.mockReturnValue(5);
+		store.grantPackageToUser.mockImplementation(() => {
+			throw new Error('disk I/O error');
+		});
+		const res = router.handle(api('PUT', '/api/grants', { package: 'pkg', target: 'user:alice' }));
+		expect(res.status).toBe(500);
+		expect((res.body as { error: { code: string } }).error.code).toBe('generic');
+		expect(logger.error).toHaveBeenCalledWith(
+			expect.objectContaining({ err: expect.any(Error), path: '/api/grants' }),
+			expect.any(String),
+		);
 	});
 
 	test.each([

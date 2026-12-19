@@ -1,8 +1,21 @@
 import Database from 'better-sqlite3';
 import { spawnSync } from 'node:child_process';
+import * as crypto from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+
+/**
+ * 构造与 verifyPassword 兼容的 v1 哈希。
+ *
+ * 导入命令只校验哈希形态，但测试数据仍按真实算法生成（同 salt/pepper 口径），
+ * 保证导入后的账号可以直接走登录链路。
+ */
+function v1Hash(password: string, secret = ''): string {
+	const salt = crypto.randomBytes(16).toString('hex');
+	const digest = crypto.pbkdf2Sync(password, `${salt}:${secret}`, 10000, 64, 'sha512').toString('hex');
+	return `v1$10000$${salt}$${digest}`;
+}
 
 /**
  * 管理命令（scripts/users.mjs）端到端测试：以子进程方式真实执行 CLI，
@@ -318,9 +331,20 @@ describe('user CLI', () => {
 		expect(typeof data[0].password).toBe('string');
 	});
 
+	test('import 拒绝明文口令（仅接受哈希）', () => {
+		const file = join(dir, 'plain.json');
+		writeFileSync(file, JSON.stringify([{ username: 'mallory', password: 'plaintext-pw', role: 'user' }]));
+		const r = run(['import', file, '--db', db, '--as', 'bob', '--admin-password', 'pw2']);
+		expect(r.status).toBe(1);
+		expect(r.stderr).toContain('不是哈希');
+		// 明文不得落库
+		const list = run(['list', '--db', db, '--as', 'bob', '--admin-password', 'pw2']);
+		expect(list.stdout).not.toContain('mallory');
+	});
+
 	test('import 默认遇到已存在用户报错', () => {
 		const file = join(dir, 'dup.json');
-		writeFileSync(file, JSON.stringify([{ username: 'bob', password: 'x', role: 'admin' }]));
+		writeFileSync(file, JSON.stringify([{ username: 'bob', password: v1Hash('x'), role: 'admin' }]));
 		const r = run(['import', file, '--db', db, '--as', 'bob', '--admin-password', 'pw2']);
 		expect(r.status).toBe(1);
 		expect(r.stderr).toContain('已存在');
@@ -331,8 +355,8 @@ describe('user CLI', () => {
 		writeFileSync(
 			file,
 			JSON.stringify([
-				{ username: 'bob', password: 'whatever', role: 'admin' },
-				{ username: 'dave', password: 'h-dave', role: 'user' },
+				{ username: 'bob', password: v1Hash('whatever'), role: 'admin' },
+				{ username: 'dave', password: v1Hash('h-dave'), role: 'user' },
 			]),
 		);
 		const r = run(['import', file, '--db', db, '--as', 'bob', '--admin-password', 'pw2', '--on-duplicate', 'skip']);
@@ -392,6 +416,60 @@ describe('user CLI', () => {
 		]);
 		expect(del.status).toBe(0);
 		expect(del.stdout).toContain('未发现 dave 的 token 记录');
+	});
+
+	test('import 预校验失败整批不落库（阶段一先于任何写入）', () => {
+		const file = join(dir, 'partial.json');
+		writeFileSync(
+			file,
+			JSON.stringify([
+				{ username: 'carol', password: v1Hash('h-carol'), role: 'user' },
+				{ username: 'mallory', password: 'plaintext-pw', role: 'user' },
+			]),
+		);
+		const r = run(['import', file, '--db', db, '--as', 'bob', '--admin-password', 'pw2']);
+		expect(r.status).toBe(1);
+		expect(r.stderr).toContain('不是哈希');
+		// 第一条合法记录也不得落库：阶段一全量预校验，未通过前不开事务
+		const list = run(['list', '--db', db, '--as', 'bob', '--admin-password', 'pw2']);
+		expect(list.stdout).not.toContain('carol');
+	});
+
+	test('import overwrite 覆盖密码与角色', () => {
+		const importedHash = v1Hash('new-admin-pw');
+		const file = join(dir, 'overwrite.json');
+		writeFileSync(file, JSON.stringify([{ username: 'bob', password: importedHash, role: 'user' }]));
+		const r = run([
+			'import',
+			file,
+			'--db',
+			db,
+			'--as',
+			'bob',
+			'--admin-password',
+			'pw2',
+			'--on-duplicate',
+			'overwrite',
+		]);
+		expect(r.status).toBe(0);
+		expect(r.stdout).toContain('更新 1');
+		// 直接查库断言（此时 bob 已非 admin，走 CLI export 会因权限失败）
+		const raw = new Database(db.replace(/^file:/, ''));
+		try {
+			const bob = raw.prepare('SELECT role, password FROM users WHERE username = ?').get('bob') as {
+				role: string;
+				password: string;
+			};
+			expect(bob).toEqual({ role: 'user', password: importedHash });
+			// 还原 bob 的管理员身份与口令，避免污染后续用例
+			raw.prepare('UPDATE users SET role = ?, password = ? WHERE username = ?').run(
+				'admin',
+				v1Hash('pw2', 's3cret'),
+				'bob',
+			);
+		} finally {
+			raw.close();
+		}
 	});
 
 	test('import 校验非法 JSON 与字段格式', () => {
@@ -595,6 +673,40 @@ describe('user CLI', () => {
 		const bad = run(['--locale-dir', join(dir, 'missing'), 'frobnicate']);
 		expect(bad.status).toBe(1);
 		expect(bad.stderr).toContain('语言目录加载失败');
+	});
+
+	test('缺省 cwd/locales 存在即自动加载自定义语言（b7_a）', () => {
+		const dir = mkdtempSync(join(tmpdir(), 'auth-sqlite-default-locale-'));
+		try {
+			mkdirSync(join(dir, 'locales'));
+			writeFileSync(join(dir, 'locales', 'fr-FR.json'), JSON.stringify({ cli: { help: 'AIDE PERSONNALISEE' } }));
+			const r = spawnSync(process.execPath, [CLI, '--locale', 'fr-FR', '--help'], {
+				cwd: dir,
+				env: { ...process.env, AUTH_SQLITE_PASSWORD_SECRET: 's3cret' },
+				encoding: 'utf8',
+			});
+			expect(r.status).toBe(0);
+			expect(r.stdout).toContain('AIDE PERSONNALISEE');
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	test('缺省 cwd/locales 内容非法时报错退出（与插件同口径，不静默降级）', () => {
+		const dir = mkdtempSync(join(tmpdir(), 'auth-sqlite-bad-locale-'));
+		try {
+			mkdirSync(join(dir, 'locales'));
+			writeFileSync(join(dir, 'locales', 'zh-CN.json'), '{not json');
+			const r = spawnSync(process.execPath, [CLI, '--help'], {
+				cwd: dir,
+				env: { ...process.env, AUTH_SQLITE_PASSWORD_SECRET: 's3cret' },
+				encoding: 'utf8',
+			});
+			expect(r.status).toBe(1);
+			expect(r.stderr).toContain('语言目录加载失败');
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
 	});
 
 	test('user:disable / user:enable：禁用后管理鉴权被拒、展示、恢复与唯一管理员保护', () => {

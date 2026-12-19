@@ -25,6 +25,7 @@ export const CORE = {
 	'log.auth.failed': '认证失败：@{username}',
 	'log.access.anonymous': '匿名访问被拒绝：@{pkg}',
 	'log.access.denied': '@{username} 无权访问 @{pkg}',
+	'log.access.blocked': '@{username} 的访问被阻止：@{pkg}（原因：@{reason}）',
 	'log.access.failed': '授权失败：@{username}',
 	'log.adduser.exists': '用户 @{username} 已存在',
 	'log.adduser.created': '用户 @{username} 创建成功',

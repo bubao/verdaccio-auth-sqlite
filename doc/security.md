@@ -45,6 +45,14 @@ openssl rand -hex 32
   一旦某包存在 `packages_access` 记录，则仅命中直授或分组授权的访问被允许。
 - 实践建议：对内部敏感包，及时在 `packages` 登记并配置最小化的
   `packages_access`；审计时重点检查"已登记但无授权记录"之外的误放行。
+- 多条登记取**并集**：包名同时命中精确登记与 `@scope/*` 通配时，任一登记上的
+  直授或分组授权都放行。要收紧某个包必须逐条撤销（`revoke <pkg>` 按登记时的
+  模式名匹配）；插件不做隐式收窄，也不会把宿主 ACL 当成覆盖源。
+- 宿主 `config.yaml` 顶层的 `packages:` ACL 不是本插件的配置项。@verdaccio/auth
+  在本插件返回"拒绝"之后还会用内置默认实现按该 ACL 再判一次（6.11.x 依赖的
+  `@verdaccio/auth@8.1.10`、7.x 的 `9.0.0-next-*` 均为这一滚动回落逻辑），命中仍会
+  放行。因此授权配置以本插件为准，遗留的顶层 ACL 应在迁移时清空，避免两处规则
+  叠加造成"以为已收窄其实被放行"。本插件一旦放行则短路该回落，不会二次询问。
 - 所有写操作（`adduser` / `changePassword` / 直接改库）绕过 Verdaccio 的包
   授权体系，数据库文件本身的访问控制即最后一道防线。
 
@@ -126,7 +134,9 @@ openssl rand -hex 32
 - `password_max_age_days` 从 `users.password_changed_at`（创建或上次改密时间）
   起算；缺省 `0` 关闭。到期后 `authenticate` 直接拒绝并写入 `auth.expired`
   审计事件，用户改密后即可恢复。旧库首次打开时会自动补列并把该列回填为
-  各账号的 `created_at`，即从升级时刻起算有效期。
+  各账号的 `created_at`，随后把列默认值重建为 `CURRENT_TIMESTAMP`，与新建库一致。
+  库内时间文本（SQLite 产出的无时区 UTC 串）一律按 UTC 解析，避免宿主时区不同
+  导致过期判定整体偏移。
 - 策略只约束插件内的注册与改密入口；管理员用 `pnpm user:passwd` 重置口令
   不受 `password_policy` 限制（应急通道），请仅在必要时使用。
 

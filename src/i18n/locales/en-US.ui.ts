@@ -34,6 +34,7 @@ export const UI = {
 	'ui.error.policy': 'password does not meet policy: {reasons}',
 	'ui.error.last_admin': 'cannot demote or delete the only administrator',
 	'ui.error.account_disabled': 'this account is disabled, contact an administrator',
+	'ui.error.password_expired': 'password expired, change it before using the admin console',
 	'ui.error.last_admin_disable': 'cannot disable the only enabled administrator',
 	'ui.error.owns_groups': 'user {name} still owns {count} group(s); transfer or delete them first',
 	'ui.error.generic': 'operation failed, check server logs',

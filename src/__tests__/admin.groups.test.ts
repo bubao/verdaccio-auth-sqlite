@@ -54,6 +54,30 @@ describe('管理 REST API：分组', () => {
 		expect((res.body as { error: { code: string } }).error.code).toBe('conflict');
 	});
 
+	test('POST /api/groups 并发撞唯一索引（先查后写漏网）→ 409', () => {
+		store.findGroupByName.mockReturnValue(null);
+		store.createGroup.mockImplementation(() => {
+			throw new Error('UNIQUE constraint failed: groups.name');
+		});
+		const res = router.handle(api('POST', '/api/groups', { name: 'team-a' }));
+		expect(res.status).toBe(409);
+		expect((res.body as { error: { code: string } }).error.code).toBe('conflict');
+	});
+
+	test('POST /api/groups 存储层抛非约束错误 → 上抛由 runHandler 兜底为 500', () => {
+		store.findGroupByName.mockReturnValue(null);
+		store.createGroup.mockImplementation(() => {
+			throw new Error('disk I/O error');
+		});
+		const res = router.handle(api('POST', '/api/groups', { name: 'team-a' }));
+		expect(res.status).toBe(500);
+		expect((res.body as { error: { code: string } }).error.code).toBe('generic');
+		expect(logger.error).toHaveBeenCalledWith(
+			expect.objectContaining({ err: expect.any(Error), path: '/api/groups' }),
+			expect.any(String),
+		);
+	});
+
 	test('PATCH /api/groups/:name 重命名', () => {
 		store.findGroupByName.mockImplementation((name: string) =>
 			name === 'team-a' ? { id: 1, name: 'team-a' } : null,
@@ -62,6 +86,34 @@ describe('管理 REST API：分组', () => {
 		expect(res.status).toBe(200);
 		expect(store.renameGroup).toHaveBeenCalledWith(1, 'team-b');
 		expect(audit).toHaveBeenCalledWith('admin.group.renamed', { detail: { from: 'team-a', to: 'team-b' } });
+	});
+
+	test('PATCH /api/groups/:name 并发改名撞唯一索引 → 409', () => {
+		store.findGroupByName.mockImplementation((name: string) =>
+			name === 'team-a' ? { id: 1, name: 'team-a' } : null,
+		);
+		store.renameGroup.mockImplementation(() => {
+			throw new Error('UNIQUE constraint failed: groups.name');
+		});
+		const res = router.handle(api('PATCH', '/api/groups/team-a', { name: 'team-b' }));
+		expect(res.status).toBe(409);
+		expect((res.body as { error: { code: string } }).error.code).toBe('conflict');
+	});
+
+	test('PATCH /api/groups/:name 存储层抛非约束错误 → 上抛由 runHandler 兜底为 500', () => {
+		store.findGroupByName.mockImplementation((name: string) =>
+			name === 'team-a' ? { id: 1, name: 'team-a' } : null,
+		);
+		store.renameGroup.mockImplementation(() => {
+			throw new Error('disk I/O error');
+		});
+		const res = router.handle(api('PATCH', '/api/groups/team-a', { name: 'team-b' }));
+		expect(res.status).toBe(500);
+		expect((res.body as { error: { code: string } }).error.code).toBe('generic');
+		expect(logger.error).toHaveBeenCalledWith(
+			expect.objectContaining({ err: expect.any(Error), path: '/api/groups/team-a' }),
+			expect.any(String),
+		);
 	});
 
 	test.each([

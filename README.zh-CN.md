@@ -87,6 +87,7 @@ npm adduser --registry http://localhost:4873
 | `messages` | — | 以点分键（或嵌套对象）内联在 `auth.auth-sqlite` 下的覆盖项，优先级最高，盖过任何语言文件。 |
 | `middleware_enabled` | — | 优先于 `middlewares.auth-sqlite.enabled`；为 `false` 时卸载 `/admin-sqlite`，不影响认证本身。 |
 | `default_policy` | `'allow'` | 包未命中任何「带授权的登记」时的默认策略：`allow` 放行（缺省），`deny` 只允许被登记且有授权的包（白名单）。匿名访问与该项无关，一律拒绝。 |
+| `locale_check` | `off` | 启动时拿内置键集校验自定义 / 内联文案：`warn` 逐条告警未知键，`error` 直接启动失败；缺键不报。 |
 
 自定义语言示例——YAML（等价于 JSON + 点分键）：
 

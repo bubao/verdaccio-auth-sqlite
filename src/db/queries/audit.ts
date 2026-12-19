@@ -8,7 +8,11 @@ export interface AuditQueries {
 		fields?: { username?: string; packageName?: string; detail?: Record<string, unknown> },
 	): void;
 	listAuditEvents(limit?: number): AuditEventRow[];
-	listAllAuditEvents(): AuditEventRow[];
+	/**
+	 * 导出用：只取最近的 limit 条并按 id 升序返回（等价于全量升序的尾部切片，
+	 * 但整表不进内存，上限由 SQL 保证）。
+	 */
+	listRecentAuditEvents(limit: number): AuditEventRow[];
 	deleteAuditEventsBefore(dateStr: string): number;
 }
 
@@ -35,9 +39,13 @@ export function createAuditQueries(db: Database.Database): AuditQueries {
 			return db.prepare('SELECT * FROM audit_events ORDER BY id DESC LIMIT ?').all(limit) as AuditEventRow[];
 		},
 
-		/** 全量审计（导出用，按时间升序）。 */
-		listAllAuditEvents() {
-			return db.prepare('SELECT * FROM audit_events ORDER BY id ASC').all() as AuditEventRow[];
+		/**
+		 * 导出用：先按 id 倒序取最近 limit 条，再翻回升序输出。
+		 */
+		listRecentAuditEvents(limit) {
+			return db
+				.prepare('SELECT * FROM (SELECT * FROM audit_events ORDER BY id DESC LIMIT ?) ORDER BY id ASC')
+				.all(limit) as AuditEventRow[];
 		},
 
 		/**

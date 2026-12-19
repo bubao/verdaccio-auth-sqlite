@@ -36,7 +36,7 @@ jobs:
 
             # 供应链卡口：只审计进入发布产物（lib/ 运行时依赖）的生产依赖；
             # 仓库 .npmrc 指向 npmmirror，其不提供 audit 端点，故显式走官方源。
-            # 开发链（jest→glob/minimatch）的已知通告不阻断发版，见 doc/benchmarks.md §5。
+            # 开发链（jest→glob/minimatch）的已知通告不阻断发版，见 doc/benchmarks.md §4。
             - name: Security audit (prod dependencies)
               run: pnpm audit --prod --registry=https://registry.npmjs.org
 

@@ -92,7 +92,7 @@ describe('toExpressMiddleware（Express 桥接）', () => {
 	});
 
 	test('文本响应写出 Content-Type 与自定义头', () => {
-		store.listAllAuditEvents.mockReturnValue([]);
+		store.listRecentAuditEvents.mockReturnValue([]);
 		const run = mount();
 		const res = run({
 			url: '/api/audit/export?format=csv',

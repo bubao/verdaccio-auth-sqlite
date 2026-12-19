@@ -14,8 +14,8 @@ export interface GrantTarget {
 	name: string;
 }
 
-/** 解析 "user:<name>" / "group:<name>"；非法返回 null */
-export function parseGrantTarget(spec: string): GrantTarget | null {
+/** 解析 "user:<name>" / "group:<name>"；非法返回 null（仅本模块内部使用） */
+function parseGrantTarget(spec: string): GrantTarget | null {
 	if (spec.startsWith('user:')) {
 		const name = spec.slice('user:'.length);
 		return name.length > 0 ? { kind: 'user', name } : null;

@@ -17,7 +17,7 @@ interface PackageEntryRow {
  * 包名与授权登记项的匹配：精确相等，或模式以 `*` 结尾时按前缀匹配。
  * 例如 `@org/*` 命中 `@org/a`、`@org/b`，但不命中 `@other/a` 或 `@org`。
  */
-export function matchesPackagePattern(pattern: string, packageName: string): boolean {
+function matchesPackagePattern(pattern: string, packageName: string): boolean {
 	if (pattern === packageName) {
 		return true;
 	}

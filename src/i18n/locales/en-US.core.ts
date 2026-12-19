@@ -25,6 +25,7 @@ export const CORE = {
 	'log.auth.failed': 'authentication failed for @{username}',
 	'log.access.anonymous': 'anonymous access denied for @{pkg}',
 	'log.access.denied': '@{username} is not allowed to access @{pkg}',
+	'log.access.blocked': '@{username} access blocked for @{pkg} (reason: @{reason})',
 	'log.access.failed': 'authorization failed for @{username}',
 	'log.adduser.exists': 'user @{username} already exists',
 	'log.adduser.created': 'user @{username} created',

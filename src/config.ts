@@ -119,11 +119,11 @@ export function createPluginContext(config: PluginInitConfig, optionsConfig?: Cu
 			passwordSecret: authConfig.password_secret ?? '',
 			passwordIterations: normalizeIterations(authConfig.password_iterations),
 			allowRegistration: authConfig.allow_registration ?? true,
-			maxLoginFailures: authConfig.max_login_failures ?? 5,
-			lockoutMinutes: authConfig.lockout_minutes ?? 15,
+			maxLoginFailures: normalizeInteger(authConfig.max_login_failures, 5),
+			lockoutMinutes: normalizeInteger(authConfig.lockout_minutes, 15),
 			auditEnabled: authConfig.audit_enabled ?? true,
 			passwordPolicy: normalizePasswordPolicy(authConfig.password_policy),
-			passwordMaxAgeDays: authConfig.password_max_age_days ?? 0,
+			passwordMaxAgeDays: normalizeInteger(authConfig.password_max_age_days, 0),
 			// 仅 'deny' 生效，其余（含缺省）按 allow，保持向后兼容
 			defaultPolicy: authConfig.default_policy === 'deny' ? 'deny' : 'allow',
 			middlewareEnabled,
@@ -131,12 +131,37 @@ export function createPluginContext(config: PluginInitConfig, optionsConfig?: Cu
 	};
 }
 
-/** 归一化 PBKDF2 迭代数：非法值（非正整数）回落默认 10000 */
-function normalizeIterations(value: number | undefined): number {
-	if (value === undefined || !Number.isInteger(value) || value <= 0) {
+/** 迭代数上限：防止误配成天文数字把每次登录变成分钟级 CPU 消耗（自 DoS） */
+const MAX_PBKDF2_ITERATIONS = 1_000_000;
+
+/**
+ * 数值配置归一化：接受数字或可解析的数字字符串，非有限值回落 fallback。
+ *
+ * 必须做这层转换：YAML 里 `lockout_minutes: "15"`（带引号）会原样透传成字符串，
+ * 下游 `fails >= NaN` 恒 false / `now + NaN` 让锁定与过期策略静默失效。
+ */
+function normalizeNumeric(value: unknown, fallback: number): number {
+	const numeric =
+		typeof value === 'number' ? value : typeof value === 'string' && value.trim() !== '' ? Number(value) : NaN;
+	return Number.isFinite(numeric) ? numeric : fallback;
+}
+
+/** 归一化为不小于 min 的整数；非法值回落 fallback */
+function normalizeInteger(value: unknown, fallback: number, min = 0): number {
+	const numeric = normalizeNumeric(value, NaN);
+	if (!Number.isFinite(numeric)) {
+		return fallback;
+	}
+	return Math.max(min, Math.trunc(numeric));
+}
+
+/** 归一化 PBKDF2 迭代数：非法值（非正整数 / 非有限值）回落默认 10000，超上限则钳制 */
+function normalizeIterations(value: unknown): number {
+	const numeric = normalizeNumeric(value, NaN);
+	if (!Number.isFinite(numeric) || numeric <= 0) {
 		return DEFAULT_PBKDF2_ITERATIONS;
 	}
-	return value;
+	return Math.min(Math.trunc(numeric), MAX_PBKDF2_ITERATIONS);
 }
 
 /** 归一化 locale_check：仅 `warn` / `error` 生效，其余（含缺省）按 `off` */

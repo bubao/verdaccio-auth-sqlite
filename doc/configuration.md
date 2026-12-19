@@ -15,7 +15,7 @@ auth:
 | --- | --- | --- | --- |
 | `url` | 是 | string | 数据库地址的唯一来源。允许 `file:` 前缀（运行时自动剥离，也可省略）。相对路径以 Verdaccio 进程 cwd 为基准；建议生产用绝对路径。为空或缺失时插件构造即抛错。 |
 | `password_secret` | 否 | string | PBKDF2 pepper，混入每次哈希计算；每个账号另有独立随机盐存于哈希中（`v1$<迭代数>$<盐>$<摘要>`）。可留空（仍会哈希，但所有账号共用同一 pepper），生产环境建议设长随机串。缺省视为 `''`。 |
-| `password_iterations` | 否 | number | PBKDF2 迭代次数（工作因子），默认 `10000`；必须为正整数，非法值回落默认。 |
+| `password_iterations` | 否 | number | PBKDF2 迭代次数（工作因子），默认 `10000`；必须为正数，非法值回落默认，超过 `1000000` 会钳到上限（防止误配成天文数字拖慢每次登录）。 |
 | `allow_registration` | 否 | boolean | 是否允许远程自助注册（`npm adduser`）。设为 `false` 即锁定注册：此时提交的「口令」必须是有效的一次性邀请码（`pnpm invite:create` 创建），否则一律拒绝；默认 `true`。 |
 | `max_login_failures` | 否 | number | 登录防爆破阈值：同一账号连续认证失败达到该次数后临时锁定。默认 `5`，设为 `0` 关闭。 |
 | `lockout_minutes` | 否 | number | 触发锁定后的封禁时长（分钟）。默认 `15`。 |
@@ -28,10 +28,29 @@ auth:
 | `messages` | 否 | object | 内联覆盖：以点分键直接写在 `auth.auth-sqlite` 配置里，优先级最高（同名键盖过目录文件）。支持嵌套对象写法，运行时扁平化后与目录文件等价合并。 |
 | `locale_check` | 否 | string | 自定义键体检：`off`（默认，不检查）/ `warn`（把内置目录之外的未知键以 warn 日志列出，提示拼写或过期键）/ `error`（发现未知键直接构造抛错）。未知键不影响运行（运行时按原样回落），但通常意味着拼错或插件升级后键已改名。 |
 
+密码策略有**两套来源**，各自独立生效、互不读取：插件侧来自上表
+`auth.auth-sqlite.password_policy`（config.yaml）；本地管理命令（`pnpm user:add` / `passwd`）来自环境变量 `AUTH_SQLITE_PASSWORD_MIN_LENGTH` / `AUTH_SQLITE_PASSWORD_REQUIRE_MIXED_CASE` / `AUTH_SQLITE_PASSWORD_REQUIRE_NUMBER`
+（见 `scripts/users.mjs` 顶部说明与策略构造处）。两者设计为**同值对齐**——若只在
+config.yaml 收紧而忘了给管理命令配同名环境变量，管理员通道就能写入弱口令。部署
+时应把两组配置视为同一份策略的两个副本并同步修改。
+
+包授权以本插件的 `packages` / `packages_access` 为唯一推荐配置入口。Verdaccio
+在本插件返回「拒绝」后还会用 `@verdaccio/auth` 的内置默认实现按顶层
+`packages:` ACL 再判一次（6.11.x 依赖的 `@verdaccio/auth@8.1.10` 与 7.x 的
+`9.0.0-next-*` 均为该滚动回落逻辑），命中仍会放行；本插件一旦放行则短路该回落。
+遗留的顶层 ACL 应在迁移时清空，避免两处规则叠加。多条登记取并集，收窄某个包
+只能逐条撤销（`revoke` 按登记时的模式名匹配），详见 doc/deployment.md 与
+doc/security.md。
+
 配置缺失时的行为：构造函数抛出
 `[auth-sqlite] 缺少必需配置 "auth.auth-sqlite.url"`（`locale: en-US` 时为英文）。
 `locale_dir` 无法读取或文件内容非法时构造抛错（消息同样按 `locale` 渲染）；
 注意只有**显式配置**的目录缺失才抛错，缺省的 `locales/` 不存在是正常情况。
+
+数值字段（`password_iterations`、`max_login_failures`、`lockout_minutes`、
+`password_max_age_days`）统一做归一化：数字或可解析的数字字符串都接受，小数按整数
+部分截断，负数抬底为 `0`，空串与非数字回落各自默认值。这样 YAML 里写成
+`lockout_minutes: "15"`（带引号）也不会让锁定 / 过期策略静默失效。
 
 ### 管理 API 挂载
 

@@ -18,4 +18,3 @@ locales/*.yml
 locales/*.json
 locales/*.js
 locales/*.cjs
-file::memory:

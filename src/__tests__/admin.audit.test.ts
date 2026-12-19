@@ -1,4 +1,5 @@
 import { adminHeader, api, makeRequest, setupRouter, type AdminRouter, type MockStore } from './helpers/admin';
+import { AUDIT_QUERY_MAX_ROWS } from '../constants';
 
 /**
  * 管理 REST API：审计查询 / 导出 / 清理与安全总览。
@@ -38,9 +39,18 @@ describe('管理 REST API：审计与安全', () => {
 		expect((res.body as { error: { code: string } }).error.code).toBe('limit_positive');
 	});
 
+	test('GET /api/audit limit 超上限时钳到上限（不报错）', () => {
+		store.listAuditEvents.mockReturnValue([]);
+		const res = router.handle(
+			makeRequest('GET', '/api/audit', { query: { limit: '999999' }, authorization: adminHeader() }),
+		);
+		expect(res.status).toBe(200);
+		expect(store.listAuditEvents).toHaveBeenCalledWith(AUDIT_QUERY_MAX_ROWS);
+	});
+
 	test('GET /api/audit/export 默认 JSON 导出', () => {
 		const events = [{ id: 1, event: 'auth.success', username: null, package: null, detail: null, created_at: 'x' }];
-		store.listAllAuditEvents.mockReturnValue(events);
+		store.listRecentAuditEvents.mockReturnValue(events);
 		const res = router.handle(api('GET', '/api/audit/export'));
 		expect(res.status).toBe(200);
 		expect(res.contentType).toBe('application/json; charset=utf-8');
@@ -49,7 +59,7 @@ describe('管理 REST API：审计与安全', () => {
 	});
 
 	test('GET /api/audit/export?format=csv 输出转义后的 CSV', () => {
-		store.listAllAuditEvents.mockReturnValue([
+		store.listRecentAuditEvents.mockReturnValue([
 			{
 				id: 1,
 				event: 'auth.success',
@@ -88,6 +98,33 @@ describe('管理 REST API：审计与安全', () => {
 		);
 		expect(res.status).toBe(400);
 		expect((res.body as { error: { code: string } }).error.code).toBe('format_invalid');
+	});
+
+	test.each([['0'], ['abc']])('GET /api/audit/export?limit=%s → 400', (limit) => {
+		const res = router.handle(
+			makeRequest('GET', '/api/audit/export', { query: { limit }, authorization: adminHeader() }),
+		);
+		expect(res.status).toBe(400);
+		expect((res.body as { error: { code: string } }).error.code).toBe('limit_positive');
+	});
+
+	test('GET /api/audit/export limit 超上限时钳到上限后导出', () => {
+		store.listRecentAuditEvents.mockReturnValue([
+			{ id: 1, event: 'auth.success', username: null, package: null, detail: null, created_at: 'x' },
+		]);
+		const res = router.handle(
+			makeRequest('GET', '/api/audit/export', { query: { limit: '999999' }, authorization: adminHeader() }),
+		);
+		expect(res.status).toBe(200);
+		expect(store.listRecentAuditEvents).toHaveBeenCalledWith(AUDIT_QUERY_MAX_ROWS);
+		expect(JSON.parse(res.text as string)).toHaveLength(1);
+	});
+
+	test('GET /api/audit/export 走 SQL 层截断查询（不再全表加载）', () => {
+		store.listRecentAuditEvents.mockReturnValue([]);
+		const res = router.handle(api('GET', '/api/audit/export'));
+		expect(res.status).toBe(200);
+		expect(store.listRecentAuditEvents).toHaveBeenCalledWith(AUDIT_QUERY_MAX_ROWS);
 	});
 
 	test('POST /api/audit/prune 清理早于截止日的事件', () => {

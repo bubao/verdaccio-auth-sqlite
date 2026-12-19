@@ -125,23 +125,6 @@ export function availableLocales(): string[] {
 }
 
 /**
- * 取指定语言的整份消息表（深拷贝，供序列化 / 前端拉取）。
- * 未提及的键不会补齐其他语言——调用方按需取用。
- * @param locale 语言标签（宽容解析，缺省回落默认语言）
- */
-export function messagesOf(locale?: string | null): Messages {
-	return defaultCatalog.table(locale);
-}
-
-/**
- * 取全部已注册语言的消息表（locale -> 消息表 深拷贝），
- * 供管理台等前端一次性拉取并离线切换语言。
- */
-export function allMessages(): Record<string, Messages> {
-	return defaultCatalog.all();
-}
-
-/**
  * 注册 / 更新一种语言的消息表（写入默认实例）。
  * @param tag 语言标签，如 `fr-FR`（作为 `<tag>.json` 文件名时同名加载）
  * @param messages 键值表；值必须是字符串

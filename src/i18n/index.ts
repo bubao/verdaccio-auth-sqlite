@@ -15,12 +15,10 @@ export type { Locale, MessageParams, Messages, RegisterLocaleOptions, Translator
 export type { MessageKey } from './locales/zh-CN';
 export {
 	MESSAGES,
-	allMessages,
 	availableLocales,
 	createMessageCatalog,
 	createTranslator,
 	interpolate,
-	messagesOf,
 	normalizeLocale,
 	registerLocale,
 	unknownMessageKeys,

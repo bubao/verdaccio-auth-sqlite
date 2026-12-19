@@ -101,18 +101,16 @@ store.isPackageGranted(record, pkg.name, defaultPolicy)：
 ## 4. 数据模型要点
 
 ```
-users ──< group_users >── groups
-  │                          │
-  │                          └──< packages（group_id 可选）
-  └──< packages（owner_id 可选）
-packages ──< packages_access >── users / groups
+users ──< group_users >── groups（owner_id 指向 users）
+packages（name + scope）──< packages_access >── users / groups
 ```
 
 - `packages` 中 `name + scope` 唯一，另有 `(name) WHERE scope IS NULL` 部分唯一
   索引兜住 NULL 语义；`packages_access` 对 `(package_id, user_id)`（仅直授行，
   `WHERE group_id IS NULL`）、`(package_id, group_id)` 分别唯一。
 - 授权判定只读 `packages`、`packages_access` 与 `group_users`；历史版本遗留的
-  `group_scopes` / `group_scopes_users` 死表在打开时由 `migrate()` 删除。
+  `group_scopes` / `group_scopes_users` 死表、以及 `packages.group_id / owner_id / access` 与 `group_users.role` 死列在打开时由 `migrate()` 删除（参与外键定义的
+  列需重建表，实测 SQLite 3.53.2 拒绝直接 DROP COLUMN）。
 - `packages_access.package_id` 是指向 `packages(id)` 的外键且 `ON DELETE CASCADE`；
   旧库首次打开会重建该表补齐外键并保留既有授权行。
 - 完整 DDL 在 `src/schema/`（表 + 索引），手工初始化脚本见 `scripts/init.sql`

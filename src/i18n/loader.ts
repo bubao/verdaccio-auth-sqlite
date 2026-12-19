@@ -1,5 +1,5 @@
 import { readdirSync, readFileSync } from 'node:fs';
-import { basename, extname, join } from 'node:path';
+import { basename, extname, join, resolve } from 'node:path';
 import { load as loadYaml } from 'js-yaml';
 import { type MessageCatalog, defaultCatalog } from './core';
 import { flattenMessages } from './flatten';
@@ -61,14 +61,18 @@ export function loadLocaleDir(dir: string, catalog: MessageCatalog = defaultCata
 		}
 		const tag = basename(entry.name, ext);
 		const file = join(dir, entry.name);
+		// require 必须收绝对路径：相对 dir（默认约定目录 'locales'）经 join 会得到
+		// 裸标识符（如 'locales/fr.js'），Node 按包解析而非 cwd，必然 MODULE_NOT_FOUND。
+		// JSON/YAML 走 readFileSync 相对路径即可，二者基准需统一为绝对路径。
+		const absFile = resolve(dir, entry.name);
 		let data: unknown;
 		try {
 			if (ext === '.json') {
-				data = JSON.parse(readFileSync(file, 'utf8'));
+				data = JSON.parse(readFileSync(absFile, 'utf8'));
 			} else if (ext === '.yaml' || ext === '.yml') {
-				data = loadYaml(readFileSync(file, 'utf8'));
+				data = loadYaml(readFileSync(absFile, 'utf8'));
 			} else {
-				data = requireLocaleModule(file);
+				data = requireLocaleModule(absFile);
 			}
 		} catch (error) {
 			throw wrapError(`cannot load locale file ${file}: ${(error as Error).message}`, error);

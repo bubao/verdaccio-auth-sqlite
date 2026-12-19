@@ -77,6 +77,8 @@ Browse to `/admin-sqlite/` for the console and `/admin-sqlite/api/*` for the RES
 | `locale_dir` | `./locales` | Directory of custom catalogs, merged on top of the built-ins. Defaults to `locales/` under the Verdaccio process cwd and is loaded automatically when present (no config needed; a missing default directory is not an error). Supports `<tag>.json`, `<tag>.yaml`/`.yml` and CJS `<tag>.js`/`.cjs`; a new filename becomes a new selectable language. An explicitly configured directory that cannot be read still fails startup. |
 | `messages` | — | Inline overrides as dotted keys (or nested objects) under `auth.auth-sqlite`; highest priority, layered over any locale file. |
 | `middleware_enabled` | — | Takes precedence over `middlewares.auth-sqlite.enabled`; `false` unmounts `/admin-sqlite` without touching authentication. |
+| `default_policy` | `'allow'` | Fallback for packages that match no grant entry: `allow` admits any authenticated user (default); `deny` turns it into an allowlist that only admits registered packages carrying grants. Anonymous callers are always rejected either way. |
+| `locale_check` | `off` | Validates custom / inline catalogs against the built-in key set at startup: `warn` logs each unknown key, `error` aborts startup. Missing keys are never reported. |
 
 Custom catalog example — YAML (equally valid as JSON with dotted keys):
 
@@ -99,6 +101,7 @@ The database opens on plugin startup and applies an idempotent DDL, so an empty 
 
 - `authenticate` verifies the PBKDF2 hash and returns the names of the user's groups, exactly like other Verdaccio auth plugins.
 - `allow_access` / `allow_publish` / `allow_unpublish` share one rule: a package that matches no grant entry (exact name or `@scope/*`) is governed by `default_policy` (`allow` by default, `deny` for allowlist mode); once a matching entry has grants, access requires either a direct user grant or membership in a granted group, and any matching entry counts. Anonymous callers are always rejected.
+- **Keep authorization in this plugin.** The plugin's `packages` / `packages_access` tables are the recommended single source of truth. Verdaccio itself still applies a fallback when a plugin denies: `@verdaccio/auth` rolls to its built-in `allow_action`, which reads the legacy top-level `packages:` ACL from `config.yaml` (source: `@verdaccio/auth@8.1.10/build/utils.mjs` and `auth.mjs`, shipped as the auth layer for both Verdaccio 6.11.x and 7.x). So a leftover `packages:` block can still admit a caller the plugin refused. Grant-only through this plugin (or clear the top-level ACL) so the two do not disagree; the plugin granting access always short-circuits the fallback.
 - `adduser` refuses duplicate usernames and always registers plain `user` accounts (least privilege). With `allow_registration: false` the submitted password must be an unused, unexpired invite code; the account is created and the code is atomically marked used (a lost race rolls the account back).
 - `changePassword` verifies the old password before storing the new one.
 
@@ -158,7 +161,7 @@ Moving here from another backend? [doc/migration.md](doc/migration.md) covers im
 | --- | --- |
 | `users` | accounts; `username`, `password`, `role` (`admin`/`user`), nullable `disabled_at` (account disabled stamp) |
 | `groups` | named groups owned by a user |
-| `group_users` | user-group membership (`role` defaults to `owner`) |
+| `group_users` | user-group membership (one row per member; the owner lives on `groups.owner_id`) |
 | `packages` | per-package registration (`name` + `scope` unique) |
 | `packages_access` | grants: one row per package/user or package/group; `package_id` has an `ON DELETE CASCADE` foreign key to `packages` |
 | `login_attempts` | failure counters and lock deadlines (anti brute-force, see [doc/security.md](doc/security.md) §9) |

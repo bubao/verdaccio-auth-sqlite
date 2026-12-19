@@ -1,7 +1,7 @@
 import { getInternalError } from '@verdaccio/commons-api';
 import type { AuthCallback } from '@verdaccio/types';
 import type { AuthServiceOptions } from './types';
-import { findUserByCredentials } from './shared';
+import { consumeDummyVerification, findUserByCredentials, resolveAccountBlock } from './shared';
 import { clearStaleAttempt, isAccountLocked, recordFailedAttempt } from './lockout';
 
 /**
@@ -9,18 +9,31 @@ import { clearStaleAttempt, isAccountLocked, recordFailedAttempt } from './locko
  * 含锁定窗口、失败计数与口令有效期策略；异常统一回传统一文案。
  */
 export function createAuthenticate(options: AuthServiceOptions) {
-	const { store, logger, t, audit, passwordSecret, maxLoginFailures, lockoutMinutes, passwordMaxAgeDays } = options;
+	const {
+		store,
+		logger,
+		t,
+		audit,
+		passwordSecret,
+		passwordIterations,
+		maxLoginFailures,
+		lockoutMinutes,
+		passwordMaxAgeDays,
+	} = options;
 	return (username: string, password: string, cb: AuthCallback): void => {
 		try {
 			// 仅对存在的账号计数，避免攻击者利用锁定窗口探测用户名是否存在
 			const record = store.findByUsername(username);
 			if (!record) {
+				// 等成本假校验：不存在也要跑一遍真 PBKDF2，消除「存在与否」的耗时差异
+				consumeDummyVerification(passwordSecret, passwordIterations, password);
 				logger.debug({ username }, `[auth-sqlite] ${t('log.auth.user_not_found', { username })}`);
 				cb(getInternalError(t('error.generic')), false);
 				return;
 			}
-			// 禁用账号：优先于锁定判定拒绝（disabled_at 为可空列，旧 mock/数据缺列时按启用处理）
-			if (record.disabled_at != null) {
+			// 账号状态门禁（禁用 / 口令过期）与改密、包级授权共用同一判定函数
+			const blockReason = resolveAccountBlock(record, passwordMaxAgeDays);
+			if (blockReason === 'disabled') {
 				logger.warn({ username }, `[auth-sqlite] ${t('log.auth.disabled', { username })}`);
 				audit('auth.disabled', { username });
 				cb(getInternalError(t('error.account_disabled')), false);
@@ -50,15 +63,11 @@ export function createAuthenticate(options: AuthServiceOptions) {
 				return;
 			}
 			// 口令过期策略：超过 password_max_age_days 的账号强制先改密
-			// （用 findByUsername 的完整记录；findByCredentials 的返回可能不含该列）
-			if (passwordMaxAgeDays > 0) {
-				const changedAt = new Date(record.password_changed_at).getTime();
-				if (Number.isFinite(changedAt) && Date.now() - changedAt > passwordMaxAgeDays * 86_400_000) {
-					logger.warn({ username }, `[auth-sqlite] ${t('log.auth.expired', { username })}`);
-					audit('auth.expired', { username });
-					cb(getInternalError(t('error.password_expired')), false);
-					return;
-				}
+			if (blockReason === 'expired') {
+				logger.warn({ username }, `[auth-sqlite] ${t('log.auth.expired', { username })}`);
+				audit('auth.expired', { username });
+				cb(getInternalError(t('error.password_expired')), false);
+				return;
 			}
 			clearStaleAttempt(store, username, attempt);
 			audit('auth.success', { username });

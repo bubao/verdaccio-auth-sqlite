@@ -15,6 +15,7 @@ export interface AdminApiOptions {
 	passwordIterations: number;
 	maxLoginFailures: number;
 	lockoutMinutes: number;
+	passwordMaxAgeDays: number;
 	passwordPolicy: PasswordPolicy;
 	allowRegistration: boolean;
 	locale: string;
@@ -49,6 +50,7 @@ export function registerAdminApi(
 		passwordIterations: options.passwordIterations,
 		maxLoginFailures: options.maxLoginFailures,
 		lockoutMinutes: options.lockoutMinutes,
+		passwordMaxAgeDays: options.passwordMaxAgeDays,
 		passwordPolicy: options.passwordPolicy,
 		allowRegistration: options.allowRegistration,
 		locale: options.locale,

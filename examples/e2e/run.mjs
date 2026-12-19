@@ -17,6 +17,8 @@
  *  10. 非管理员访问管理 API 被拒（403）、匿名被拒（401）
  *  11. npm 登录端点可把账号口令换成 Bearer token（SPA 登录通道）
  *  12. Bearer token 访问管理 API：非管理员 403、管理员 200
+ *  13. 管理 API 写路径冒烟：POST /api/users、PATCH /api/groups/:name、
+ *      DELETE /api/groups/:name/members/:username、PUT/DELETE /api/grants
  *
  * 说明：Verdaccio 7 起默认 security.api 只接受 Bearer，Basic 在登录端点之外
  * 会被 @verdaccio/auth 直接拒绝；因此管理 API 用「注册端点签发的 token」验证，
@@ -462,6 +464,72 @@ async function main() {
 		const names = Array.isArray(users) ? users.map((item) => item.username) : [];
 		assert(names.includes(USERNAME) && names.includes(ADMIN_USERNAME), `用户列表不符：${JSON.stringify(names)}`);
 		record('管理员 Bearer token 可读用户列表', true, names.join(', '));
+
+		// --- 管理 API 写路径冒烟（代表性子集）---
+		// 覆盖 B2/B3 涉及的四个写入口：建号、改组名、删组成员、包授权增删。
+		// 组与成员是后续两条的前置数据，一并走真实 HTTP 而非直接改库。
+		const adminFetch = async (method, path, body) => {
+			const response = await fetch(`${baseUrl}/admin-sqlite${path}`, {
+				method,
+				headers: { ...bearer(adminToken), 'content-type': 'application/json' },
+				body: body === undefined ? undefined : JSON.stringify(body),
+				signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+			});
+			return { status: response.status, body: await response.json().catch(() => null) };
+		};
+
+		step = '管理 API：写路径冒烟';
+		const smokeUsername = 'smoke-user';
+		const createdUser = await adminFetch('POST', '/api/users', {
+			username: smokeUsername,
+			password: PASSWORD,
+		});
+		assert(
+			createdUser.status === 201 && createdUser.body?.username === smokeUsername,
+			`POST /api/users 返回 ${createdUser.status}：${JSON.stringify(createdUser.body)}`,
+		);
+		record('POST /api/users 建号成功', true, `${smokeUsername} role=${createdUser.body?.role}`);
+
+		const groupName = 'smoke-group';
+		const createdGroup = await adminFetch('POST', '/api/groups', { name: groupName });
+		assert(
+			createdGroup.status === 201 && createdGroup.body?.name === groupName,
+			`POST /api/groups 返回 ${createdGroup.status}：${JSON.stringify(createdGroup.body)}`,
+		);
+		const addedMember = await adminFetch('POST', `/api/groups/${groupName}/members`, {
+			username: smokeUsername,
+		});
+		assert(
+			addedMember.status === 201,
+			`POST /api/groups/:name/members 返回 ${addedMember.status}：${JSON.stringify(addedMember.body)}`,
+		);
+
+		const renamedGroup = `${groupName}-renamed`;
+		const patched = await adminFetch('PATCH', `/api/groups/${groupName}`, { name: renamedGroup });
+		assert(
+			patched.status === 200 && patched.body?.name === renamedGroup,
+			`PATCH /api/groups/:name 返回 ${patched.status}：${JSON.stringify(patched.body)}`,
+		);
+		record('PATCH /api/groups/:name 改名成功', true, `${groupName} → ${renamedGroup}`);
+
+		const removedMember = await adminFetch('DELETE', `/api/groups/${renamedGroup}/members/${smokeUsername}`);
+		assert(
+			removedMember.status === 200 && removedMember.body?.username === smokeUsername,
+			`DELETE /api/groups/:name/members/:username 返回 ${removedMember.status}：${JSON.stringify(removedMember.body)}`,
+		);
+		record('DELETE /api/groups/:name/members/:username 移除成员成功', true, renamedGroup);
+
+		const grantBody = { package: PACKAGE_NAME, target: `user:${smokeUsername}` };
+		const granted = await adminFetch('PUT', '/api/grants', grantBody);
+		assert(
+			granted.status === 200 && granted.body?.package === PACKAGE_NAME,
+			`PUT /api/grants 返回 ${granted.status}：${JSON.stringify(granted.body)}`,
+		);
+		record('PUT /api/grants 包授权成功', true, `${PACKAGE_NAME} → user:${smokeUsername}`);
+
+		const revoked = await adminFetch('DELETE', '/api/grants', grantBody);
+		assert(revoked.status === 200, `DELETE /api/grants 返回 ${revoked.status}：${JSON.stringify(revoked.body)}`);
+		record('DELETE /api/grants 回收包授权成功', true, PACKAGE_NAME);
 
 		const failed = results.filter((item) => !item.ok);
 		process.stdout.write(`\n[vas-e2e] 通过 ${results.length - failed.length}/${results.length}\n`);

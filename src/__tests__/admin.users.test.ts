@@ -131,6 +131,16 @@ describe('管理 REST API：用户', () => {
 		expect(store.createUser).not.toHaveBeenCalled();
 	});
 
+	test('POST /api/users 并发撞唯一索引（先查后写漏网）→ 409', () => {
+		store.findByUsername.mockReturnValue(null);
+		store.createUser.mockImplementation(() => {
+			throw new Error('UNIQUE constraint failed: users.username');
+		});
+		const res = router.handle(api('POST', '/api/users', { username: 'alice', password: 'pw' }));
+		expect(res.status).toBe(409);
+		expect((res.body as { error: { code: string } }).error.code).toBe('conflict');
+	});
+
 	test('POST /api/users 数据层异常 → 500 generic', () => {
 		store.createUser.mockImplementation(() => {
 			throw new Error('disk full');
@@ -197,7 +207,7 @@ describe('管理 REST API：用户', () => {
 
 	test('降级唯一管理员 → 400 last_admin', () => {
 		store.findByUsername.mockReturnValue({ ...ADMIN_ROW, username: 'root', role: 'admin' });
-		store.countAdmins.mockReturnValue(1);
+		store.isLastEnabledAdmin.mockReturnValue(true);
 		const res = router.handle(api('POST', '/api/users/root/role', { role: 'user' }));
 		expect(res.status).toBe(400);
 		expect((res.body as { error: { code: string } }).error.code).toBe('last_admin');
@@ -205,17 +215,37 @@ describe('管理 REST API：用户', () => {
 
 	test('存在多名管理员时可降级', () => {
 		store.findByUsername.mockReturnValue({ ...ADMIN_ROW, username: 'root', role: 'admin' });
-		store.countAdmins.mockReturnValue(2);
+		store.isLastEnabledAdmin.mockReturnValue(false);
 		const res = router.handle(api('POST', '/api/users/root/role', { role: 'user' }));
 		expect(res.status).toBe(200);
 		expect(store.updateRole).toHaveBeenCalledWith(1, 'user');
+	});
+
+	test('降级唯一 root 管理员同样被拦（root 是管理员别名）', () => {
+		store.findByUsername.mockReturnValue({ ...ADMIN_ROW, username: 'root', role: 'root' });
+		store.isLastEnabledAdmin.mockReturnValue(true);
+		const res = router.handle(api('POST', '/api/users/root/role', { role: 'user' }));
+		expect(res.status).toBe(400);
+		expect(store.isLastEnabledAdmin).toHaveBeenCalledWith(expect.objectContaining({ role: 'root' }));
+	});
+
+	test('已禁用的管理员降级放行（不再占用「最后一名」名额）', () => {
+		store.findByUsername.mockReturnValue({
+			...ADMIN_ROW,
+			username: 'root',
+			role: 'admin',
+			disabled_at: '2026-01-01T00:00:00.000Z',
+		});
+		store.isLastEnabledAdmin.mockReturnValue(false);
+		const res = router.handle(api('POST', '/api/users/root/role', { role: 'user' }));
+		expect(res.status).toBe(200);
 	});
 
 	test('已是目标角色（admin → admin）直接成功', () => {
 		store.findByUsername.mockReturnValue({ ...ADMIN_ROW, username: 'root', role: 'admin' });
 		const res = router.handle(api('POST', '/api/users/root/role', { role: 'admin' }));
 		expect(res.status).toBe(200);
-		expect(store.countAdmins).not.toHaveBeenCalled();
+		expect(store.isLastEnabledAdmin).not.toHaveBeenCalled();
 	});
 
 	test('普通用户改为 user（无变化）直接成功', () => {
@@ -241,11 +271,19 @@ describe('管理 REST API：用户', () => {
 
 	test('DELETE /api/users/:username 唯一管理员 → 400 last_admin', () => {
 		store.findByUsername.mockReturnValue({ ...ADMIN_ROW, username: 'root', role: 'admin' });
-		store.countAdmins.mockReturnValue(1);
+		store.isLastEnabledAdmin.mockReturnValue(true);
 		const res = router.handle(api('DELETE', '/api/users/root'));
 		expect(res.status).toBe(400);
 		expect((res.body as { error: { code: string } }).error.code).toBe('last_admin');
 		expect(store.deleteUserCascade).not.toHaveBeenCalled();
+	});
+
+	test('DELETE /api/users/:username 唯一 root 管理员同样被拦', () => {
+		store.findByUsername.mockReturnValue({ ...ADMIN_ROW, username: 'root', role: 'root' });
+		store.isLastEnabledAdmin.mockReturnValue(true);
+		const res = router.handle(api('DELETE', '/api/users/root'));
+		expect(res.status).toBe(400);
+		expect(store.isLastEnabledAdmin).toHaveBeenCalledWith(expect.objectContaining({ role: 'root' }));
 	});
 
 	test('DELETE /api/users/:username 拥有分组 → 400 owns_groups', () => {
@@ -278,7 +316,7 @@ describe('管理 REST API：用户', () => {
 
 	test('POST /api/users/:username/disable 唯一启用中的管理员 → 400 last_admin_disable', () => {
 		store.findByUsername.mockReturnValue({ ...ADMIN_ROW, username: 'root', role: 'admin' });
-		store.countEnabledAdmins.mockReturnValue(1);
+		store.isLastEnabledAdmin.mockReturnValue(true);
 		const res = router.handle(api('POST', '/api/users/root/disable'));
 		expect(res.status).toBe(400);
 		expect((res.body as { error: { code: string } }).error.code).toBe('last_admin_disable');
@@ -288,7 +326,7 @@ describe('管理 REST API：用户', () => {
 
 	test('存在多名启用中的管理员时可禁用其一', () => {
 		store.findByUsername.mockReturnValue({ ...ADMIN_ROW, username: 'root', role: 'admin' });
-		store.countEnabledAdmins.mockReturnValue(2);
+		store.isLastEnabledAdmin.mockReturnValue(false);
 		const res = router.handle(api('POST', '/api/users/root/disable'));
 		expect(res.status).toBe(200);
 		expect(store.setDisabled).toHaveBeenCalledWith(1, expect.any(String));
@@ -341,5 +379,52 @@ describe('管理 REST API：用户', () => {
 		const res = router.handle(api('GET', '/api/users'));
 		expect(res.status).toBe(403);
 		expect((res.body as { error: { code: string } }).error.code).toBe('account_disabled');
+	});
+
+	test('checkAdmin：Basic 用户名不存在 → 401，且不写失败计数', () => {
+		store.findByUsername.mockReturnValue(null);
+		store.findByCredentials.mockReturnValue(null);
+		const res = router.handle(api('GET', '/api/users'));
+		expect(res.status).toBe(401);
+		// 不存在的用户名不做等成本假校验以外的任何查询；更不能写入失败数（避免用户名枚举）
+		expect(store.getLoginAttempt).not.toHaveBeenCalled();
+		expect(store.setLoginAttempt).not.toHaveBeenCalled();
+	});
+
+	test('checkAdmin：remote_user 身份口令过期 → 403 password_expired', () => {
+		deps.passwordMaxAgeDays = 30;
+		store.findByUsername.mockReturnValue({
+			...ADMIN_ROW,
+			password_changed_at: '2020-01-01 00:00:00',
+		});
+		const res = router.handle(api('GET', '/api/users', undefined, { remoteUser: { name: 'root', groups: [] } }));
+		expect(res.status).toBe(403);
+		expect((res.body as { error: { code: string } }).error.code).toBe('password_expired');
+		expect(store.findByCredentials).not.toHaveBeenCalled();
+	});
+
+	test('checkAdmin：remote_user 身份处于锁定窗口 → 401', () => {
+		store.findByUsername.mockReturnValue(ADMIN_ROW);
+		store.getLoginAttempt.mockReturnValue({ username: 'root', fails: 5, locked_until: Date.now() + 60_000 });
+		const res = router.handle(api('GET', '/api/users', undefined, { remoteUser: { name: 'root', groups: [] } }));
+		expect(res.status).toBe(401);
+	});
+
+	test('checkAdmin：Basic 凭据验过但口令过期 → 403 password_expired', () => {
+		deps.passwordMaxAgeDays = 30;
+		store.findByCredentials.mockReturnValue({
+			...ADMIN_ROW,
+			password_changed_at: '2020-01-01 00:00:00',
+		});
+		const res = router.handle(api('GET', '/api/users'));
+		expect(res.status).toBe(403);
+		expect((res.body as { error: { code: string } }).error.code).toBe('password_expired');
+	});
+
+	test('checkAdmin：Basic 凭据验过但处于锁定窗口 → 401', () => {
+		store.findByCredentials.mockReturnValue(ADMIN_ROW);
+		store.getLoginAttempt.mockReturnValue({ username: 'root', fails: 5, locked_until: Date.now() + 60_000 });
+		const res = router.handle(api('GET', '/api/users'));
+		expect(res.status).toBe(401);
 	});
 });

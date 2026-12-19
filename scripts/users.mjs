@@ -57,6 +57,7 @@
  * 与插件的关系：本工具是管理员通道，不受 auth.allow_registration（锁注册）
  * 开关影响——锁定远程注册后，账号仍由此处创建与维护。
  */
+import { existsSync } from 'node:fs';
 import { access, copyFile, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import * as crypto from 'node:crypto';
@@ -71,9 +72,11 @@ let checkPassword;
 let createTranslator;
 let loadLocaleDir;
 let createMessageCatalog;
+let DEFAULT_LOCALE_DIR;
 let ROLES;
 let isAdminRole;
 let resolveGrantTarget;
+let AUDIT_QUERY_MAX_ROWS;
 // 当前进程独立的消息目录实例：与插件一致隔离注册副作用，
 // createTranslator / loadLocaleDir 均绑定该实例。
 let catalog;
@@ -82,7 +85,8 @@ let t;
 // 分两步加载：先只加载自包含的 i18n（失败时没有任何目录可用，只能输出固定提示），
 // 再加载其余模块（失败时已有 t，可走 cli.error.lib_load_failed）。
 try {
-	({ createTranslator, loadLocaleDir, createMessageCatalog } = await import('../lib/src/i18n/index.js'));
+	({ createTranslator, loadLocaleDir, createMessageCatalog, DEFAULT_LOCALE_DIR } =
+		await import('../lib/src/i18n/index.js'));
 	catalog = createMessageCatalog();
 	t = createTranslator(process.env.AUTH_SQLITE_LOCALE, catalog);
 } catch (error) {
@@ -96,6 +100,7 @@ try {
 	({ hashPassword, checkPassword } = await import('../lib/src/password.js'));
 	({ ROLES, isAdminRole } = await import('../lib/src/roles.js'));
 	({ resolveGrantTarget } = await import('../lib/src/grants.js'));
+	({ AUDIT_QUERY_MAX_ROWS } = await import('../lib/src/constants.js'));
 } catch (error) {
 	process.stderr.write(`${t('cli.error.lib_load_failed', { error: error?.message ?? error })}\n`);
 	process.exit(1);
@@ -235,6 +240,17 @@ async function authorizeAdmin(store, options) {
 	if (!isAdminRole(user.role)) {
 		throw new Error(t('cli.error.not_admin', { username: options.as, role: user.role }));
 	}
+}
+
+/**
+ * 判定导入文件里的 password 是否为已哈希形态。
+ *
+ * 只接受当前格式 `v1$<迭代数>$<盐 hex>$<摘要 hex>` 与历史 128 位 hex（PBKDF2-64B），
+ * 其余一律视为明文并拒绝——防止把明文口令写进数据库（verifyPassword 的明文比对分支
+ * 只为历史遗留测试库保留，不应成为新数据的来源）。
+ */
+function isHashedPassword(value) {
+	return /^v1\$\d+\$[0-9a-f]+\$[0-9a-f]+$/i.test(value) || /^[0-9a-f]{128}$/i.test(value);
 }
 
 /** 解析 pepper（与插件一致：--secret > 环境变量 > 空；为空时仍按随机盐哈希） */
@@ -485,7 +501,7 @@ const commands = {
 		if (!target) {
 			throw new Error(t('cli.error.user_missing', { name: username }));
 		}
-		if (isAdminRole(target.role) && role !== 'admin' && store.countAdmins() <= 1) {
+		if (role !== 'admin' && store.isLastEnabledAdmin(target)) {
 			throw new Error(t('cli.error.last_admin_downgrade', { name: username }));
 		}
 		store.updateRole(target.id, role);
@@ -500,7 +516,7 @@ const commands = {
 			throw new Error(t('cli.error.user_missing', { name: username }));
 		}
 		// 与 set-role / remove 同族保护：不允许禁用「唯一处于启用状态」的管理员
-		if (isAdminRole(target.role) && store.countEnabledAdmins() <= 1) {
+		if (store.isLastEnabledAdmin(target)) {
 			throw new Error(t('cli.error.last_admin_disable', { name: username }));
 		}
 		store.setDisabled(target.id, new Date().toISOString());
@@ -525,7 +541,7 @@ const commands = {
 		if (!user) {
 			throw new Error(t('cli.error.user_missing', { name: username }));
 		}
-		if (isAdminRole(user.role) && store.countAdmins() <= 1) {
+		if (store.isLastEnabledAdmin(user)) {
 			throw new Error(t('cli.error.last_admin_delete', { name: username }));
 		}
 		const ownedGroups = store.ownedGroupCount(user.id);
@@ -705,37 +721,69 @@ const commands = {
 		if (!['error', 'skip', 'overwrite'].includes(mode)) {
 			throw new Error(t('cli.error.on_duplicate', { mode }));
 		}
-		let created = 0;
-		let skipped = 0;
-		let updated = 0;
+		// 阶段一：全量预校验并生成执行计划（此阶段无任何写库动作）。
+		// 「已存在」= 库里已有或本批前序记录将创建；文件内重名因此与逐条顺序执行同口径。
+		const plan = [];
+		const plannedNames = new Set();
 		for (const item of data) {
 			if (!item || typeof item.username !== 'string' || typeof item.password !== 'string') {
 				throw new Error(t('cli.error.record_shape'));
 			}
+			if (!isHashedPassword(item.password)) {
+				throw new Error(t('cli.error.import_plaintext', { name: item.username }));
+			}
 			const role = item.role ?? 'user';
 			assertRole(role);
-			const existing = store.findByUsername(item.username);
-			if (!existing) {
-				store.createUser({ username: item.username, password: item.password, role });
-				created++;
+			const exists = Boolean(store.findByUsername(item.username)) || plannedNames.has(item.username);
+			if (!exists) {
+				plan.push({ action: 'create', username: item.username, password: item.password, role });
 			} else if (mode === 'skip') {
-				skipped++;
+				plan.push({ action: 'skip', username: item.username });
 			} else if (mode === 'overwrite') {
-				store.updatePassword(existing.id, item.password);
-				if (existing.role !== role) {
-					store.updateRole(existing.id, role);
-				}
-				updated++;
+				plan.push({ action: 'update', username: item.username, password: item.password, role });
 			} else {
 				throw new Error(t('cli.error.import_exists', { name: item.username }));
 			}
+			plannedNames.add(item.username);
 		}
-		process.stdout.write(`${t('cli.info.import_done', { created, updated, skipped })}\n`);
+		// 阶段二：整批在一个写事务内落地，任何一条失败即整体回滚（不留半批状态）
+		const counts = { created: 0, updated: 0, skipped: 0 };
+		store.withTransaction(() => {
+			for (const step of plan) {
+				if (step.action === 'skip') {
+					counts.skipped++;
+					continue;
+				}
+				if (step.action === 'create') {
+					store.createUser({ username: step.username, password: step.password, role: step.role });
+					counts.created++;
+					continue;
+				}
+				const existing = store.findByUsername(step.username);
+				if (!existing) {
+					throw new Error(t('cli.error.import_exists', { name: step.username }));
+				}
+				store.updatePassword(existing.id, step.password);
+				if (existing.role !== step.role) {
+					store.updateRole(existing.id, step.role);
+				}
+				counts.updated++;
+			}
+		});
+		process.stdout.write(
+			`${t('cli.info.import_done', { created: counts.created, updated: counts.updated, skipped: counts.skipped })}\n`,
+		);
 	},
 
 	async 'audit:list'(options, args, store) {
-		const limit = args[0] === undefined ? 50 : Number(args[0]);
+		let limit = args[0] === undefined ? 50 : Number(args[0]);
 		if (!Number.isInteger(limit) || limit <= 0) throw new Error(t('cli.error.limit_positive'));
+		if (limit > AUDIT_QUERY_MAX_ROWS) {
+			process.stderr.write(
+				`${t('cli.warn.audit_limit_clamped', { requested: limit, max: AUDIT_QUERY_MAX_ROWS })}\n`,
+			);
+			limit = AUDIT_QUERY_MAX_ROWS;
+		}
 		const rows = store.listAuditEvents(limit);
 		if (rows.length === 0) {
 			process.stdout.write(`${t('cli.empty.audit')}\n`);
@@ -827,7 +875,8 @@ const commands = {
 		if (!['json', 'csv'].includes(format)) {
 			throw new Error(t('cli.error.format_invalid', { format }));
 		}
-		const rows = store.listAllAuditEvents();
+		// SQL 层只取「最近 N 条」并翻转为升序，不再全表加载后切片（与管理 API 导出同一上限）
+		const rows = store.listRecentAuditEvents(AUDIT_QUERY_MAX_ROWS);
 		let text;
 		if (format === 'csv') {
 			const header = ['id', 'event', 'username', 'package', 'detail', 'created_at'];
@@ -958,19 +1007,26 @@ const commands = {
 
 async function main() {
 	const options = parseArgs(process.argv.slice(2));
-	// 自定义语言目录：--locale-dir > AUTH_SQLITE_LOCALE_DIR；加载失败直接退出
+	// 语言目录：--locale-dir / AUTH_SQLITE_LOCALE_DIR 显式指定时必须可加载；
+	// 未指定时按约定目录 <进程 cwd>/locales「存在才加载」，与插件 config.ts 同口径
+	// （存在但内容非法同样报错退出，不静默降级）。
 	const localeDir = options.localeDir ?? process.env.AUTH_SQLITE_LOCALE_DIR;
-	if (localeDir) {
+	const defaultLocaleDir = resolve(process.cwd(), DEFAULT_LOCALE_DIR);
+	const dirToLoad = localeDir ?? (existsSync(defaultLocaleDir) ? defaultLocaleDir : undefined);
+	if (dirToLoad) {
 		try {
-			loadLocaleDir(localeDir, catalog);
+			loadLocaleDir(dirToLoad, catalog);
 		} catch (error) {
-			process.stderr.write(`${t('error.locale_dir_invalid', { dir: localeDir, cause: error.message })}\n`);
+			process.stderr.write(`${t('error.locale_dir_invalid', { dir: dirToLoad, cause: error.message })}\n`);
 			process.exitCode = 1;
 			return;
 		}
 	}
 	// 语言优先级：--locale > AUTH_SQLITE_LOCALE > 默认（zh-CN）
 	t = createTranslator(options.locale ?? process.env.AUTH_SQLITE_LOCALE, catalog);
+	if (options.password !== undefined || options.adminPassword !== undefined) {
+		process.stderr.write(`${t('cli.warn.argv_password')}\n`);
+	}
 	if (options.help || options.positional.length === 0) {
 		process.stdout.write(helpText());
 		return;

@@ -15,6 +15,9 @@ export const CLI = {
 	'cli.error.not_admin': '用户 {username} 不是管理员（role={role}）',
 	'cli.error.admin_disabled': '管理员 {username} 的账号已被禁用，无法执行管理操作',
 	'cli.warn.plain_secret': '[warn] 未提供 --secret / AUTH_SQLITE_PASSWORD_SECRET，哈希将仅使用每账号随机盐',
+	'cli.warn.argv_password':
+		'[warn] --password / --admin-password 会出现在进程列表与 shell 历史中，建议改用交互式输入',
+	'cli.warn.audit_limit_clamped': '[warn] 审计读取上限为 {max} 条，已忽略超出部分（请求 {requested}）',
 	'cli.prompt.admin_password': '请输入 {username} 的管理员口令: ',
 	'cli.error.password_unreadable': '无法读取口令：请在交互式终端中运行，或使用 --password 指定',
 	'cli.prompt.new_password': '请输入新口令: ',
@@ -70,6 +73,8 @@ export const CLI = {
 	'cli.error.on_duplicate': '非法 --on-duplicate 值: {mode}（应为 error / skip / overwrite）',
 	'cli.error.record_shape': '每条记录必须包含字符串字段 username 与 password',
 	'cli.error.import_exists': '用户 {name} 已存在（可用 --on-duplicate overwrite 覆盖或 skip 跳过）',
+	'cli.error.import_plaintext':
+		'用户 {name} 的 password 不是哈希，已拒绝：导入仅接受 v1$... 或 128 位 hex 哈希（明文账号请先用 user:add 创建）',
 	'cli.info.import_done': '导入完成：新增 {created}，更新 {updated}，跳过 {skipped}',
 	'cli.error.limit_positive': 'limit 必须是正整数',
 	'cli.empty.audit': '（暂无审计事件）',

@@ -34,6 +34,7 @@ export const UI = {
 	'ui.error.policy': '口令不符合策略：{reasons}',
 	'ui.error.last_admin': '不能降级或删除当前唯一的管理员',
 	'ui.error.account_disabled': '该账号已被禁用，请联系管理员',
+	'ui.error.password_expired': '账号口令已过期，请先改密再访问管理台',
 	'ui.error.last_admin_disable': '不能禁用当前唯一处于启用状态的管理员',
 	'ui.error.owns_groups': '用户 {name} 仍是 {count} 个分组的拥有者，请先移交或删除这些分组',
 	'ui.error.generic': '操作失败，请查看服务端日志',

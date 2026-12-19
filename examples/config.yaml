@@ -2,7 +2,7 @@
 # 放置于 Verdaccio 的配置目录，例如 /opt/verdaccio/config.yaml
 
 storage: ./storage
-plugins: ./plugins # Verdaccio 5 默认插件目录；本地 node_modules 安装时可不配
+plugins: ./plugins # Verdaccio 6/7 默认插件目录；本地 node_modules 安装时可不配
 
 web:
     title: Private Registry (auth-sqlite)

@@ -46,6 +46,14 @@ export class SqliteStore {
 	}
 
 	/**
+	 * 在单个写事务内执行 fn；fn 抛错则整体回滚，不留下半批写入。
+	 * 供批量入口（CLI user:import）保证「要么整批生效、要么一条不动」。
+	 */
+	public withTransaction<T>(fn: () => T): T {
+		return this.db.transaction(fn)();
+	}
+
+	/**
 	 * 在线热备：VACUUM INTO 生成一致性快照副本，不阻塞当前连接的读写。
 	 * @param targetPath 目标文件路径（不得已存在，否则 SQLite 报错）
 	 */

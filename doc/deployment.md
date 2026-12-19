@@ -10,7 +10,7 @@
 - C/C++ 工具链（仅在需要从源码编译 `better-sqlite3` 时）：Linux 安装
   `python3 make g++`，macOS 安装 Xcode Command Line Tools。多数平台会直接
   下载预编译二进制，可忽略
-- Verdaccio 5.x（插件按 `@verdaccio/types` 10.x 构建）
+- Verdaccio 6.x 或 7.x（插件按 `@verdaccio/types` 10.x 构建，CI 实测 6.11.5 / 7.2.0）
 
 ## 2. 选择部署形态
 
@@ -34,7 +34,7 @@
 storage: ./storage
 web:
     title: My Private Registry
-plugins: ./plugins # Verdaccio 5 的默认插件目录（本地安装时可忽略该行）
+plugins: ./plugins # Verdaccio 6/7 的默认插件目录（本地安装时可忽略该行）
 
 auth:
     auth-sqlite:
@@ -228,7 +228,9 @@ sqlite3 /var/lib/verdaccio/data/verdaccio.db < scripts/init.sql
 
     授权规则：包名命中某条登记（精确包名，或形如 `@scope/*` 的通配模式）且该登记
     有 `packages_access` 记录时，需要用户直授或所属分组命中；同时命中多条登记时
-    取并集（任一命中即放行）。撤销通配授权时使用登记时的模式名（如 `revoke   '@myorg/*' ...`），按具体包名撤销不会命中通配登记。没有任何「带授权的登记」
+    取并集（任一命中即放行）。要让 scope 内个别包收紧，只能逐包撤销或改授——例如
+    `revoke '@myorg/*' user:bob` 后再对保留包名单独 `grant`；插件不做隐式收窄。
+    撤销通配授权时使用登记时的模式名（如 `revoke '@myorg/*' ...`），按具体包名撤销不会命中通配登记。没有任何「带授权的登记」
     命中时按配置
     `default_policy` 处理——缺省 `allow` 对所有已认证用户开放；设为 `deny` 即成
     白名单模式，未登记包一律拒绝。删除分组会同时删除以该组名义的授权行（不会转成
@@ -333,8 +335,9 @@ sudo systemctl start verdaccio
 若想演练「覆盖既有库」路径，第 2 步改为保留原库不动，第 3 步加
 `--force`，并额外验证错误凭据会被拒绝、不带 `--force` 会报「已存在」。
 
-旧版本库首次打开会自动补列（如 `users.password_changed_at`）并清理历史遗留表、
-补齐外键与索引。
+旧版本库首次打开会自动补列（如 `users.password_changed_at`，并把 1970 占位值
+回填为 `created_at`、列默认值重建为 `CURRENT_TIMESTAMP`）、清理历史遗留表、
+补齐外键与索引（含 `group_users(group_id)`）。
 
 ## 8. 常见问题
 

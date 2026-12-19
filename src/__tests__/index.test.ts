@@ -46,6 +46,7 @@ function mockStore(): any {
 		countUsers: jest.fn(),
 		countAdmins: jest.fn(),
 		countEnabledAdmins: jest.fn(),
+		isLastEnabledAdmin: jest.fn(),
 		groupsOf: jest.fn(),
 		ownedGroupCount: jest.fn(),
 		isPackageGranted: jest.fn(),
@@ -141,13 +142,40 @@ describe('AuthSqlitePlugin', () => {
 		expect(cb).toHaveBeenCalledWith(null, []);
 	});
 
-	test('password_iterations 配置生效；非法值（未配置/非整数/非正数）回落默认 10000', () => {
-		const ok = createPlugin(mockStore(), buildConfig({ password_iterations: 20000 }));
+	test('password_iterations 归一化：数字字符串生效、小数截断、非正/非有限回落、超上限钳制', () => {
+		const ok = createPlugin(mockStore(), buildConfig({ password_iterations: '20000' }));
 		expect((ok as any).password_iterations).toBe(20000);
-		for (const bad of [undefined, 1.5, 'x', 0, -5]) {
+		// 小数不是合法迭代数，按整数部分截断（仍为正，不回落）
+		expect((createPlugin(mockStore(), buildConfig({ password_iterations: 1.9 })) as any).password_iterations).toBe(
+			1,
+		);
+		for (const bad of [undefined, 'x', '', '   ', 0, -5, Number.NaN, Number.POSITIVE_INFINITY]) {
 			const plugin = createPlugin(mockStore(), buildConfig({ password_iterations: bad }));
 			expect((plugin as any).password_iterations).toBe(10000);
 		}
+		// 误配成天文数字时钳到上限，避免每次登录变成分钟级 CPU 消耗
+		expect(
+			(createPlugin(mockStore(), buildConfig({ password_iterations: 2_000_000 })) as any).password_iterations,
+		).toBe(1_000_000);
+	});
+
+	test.each([
+		['数字字符串', { max_login_failures: '7', lockout_minutes: '30', password_max_age_days: '90' }, 7, 30, 90],
+		['负数抬底为 0', { max_login_failures: -3, lockout_minutes: -1, password_max_age_days: -9 }, 0, 0, 0],
+		['小数截断', { max_login_failures: 2.9, lockout_minutes: 4.9, password_max_age_days: 5.9 }, 2, 4, 5],
+		['非法值各自回落默认', { max_login_failures: 'x', lockout_minutes: '', password_max_age_days: {} }, 5, 15, 0],
+		[
+			'空串与空白串视为缺失',
+			{ max_login_failures: '', lockout_minutes: '   ', password_max_age_days: true },
+			5,
+			15,
+			0,
+		],
+	])('数值配置归一化：%s', (_label, overrides, failures, lockout, maxAge) => {
+		const plugin = createPlugin(mockStore(), buildConfig(overrides));
+		expect((plugin as any).max_login_failures).toBe(failures);
+		expect((plugin as any).lockout_minutes).toBe(lockout);
+		expect((plugin as any).password_max_age_days).toBe(maxAge);
 	});
 
 	test('authenticate 成功返回其所在分组名', async () => {
@@ -351,6 +379,38 @@ describe('AuthSqlitePlugin', () => {
 		expect(result).toBe(false);
 	});
 
+	test('changePassword 旧口令错误但用户存在 → 计入失败次数', async () => {
+		const store = mockStore();
+		store.findByCredentials.mockReturnValue(null);
+		store.findByUsername.mockReturnValue({ id: 7, username: 'alice' });
+		store.getLoginAttempt.mockReturnValue(null);
+		const plugin = createPlugin(store);
+		const cb = jest.fn();
+		await plugin.changePassword('alice', 'bad', 'new', cb);
+		expect(store.setLoginAttempt).toHaveBeenCalledWith('alice', 1, null);
+		const [, result] = cb.mock.calls[0];
+		expect(result).toBe(false);
+	});
+
+	test('changePassword 旧口令错误且用户不存在 → 不写失败计数（防用户名枚举）', async () => {
+		const store = mockStore();
+		store.findByCredentials.mockReturnValue(null);
+		store.findByUsername.mockReturnValue(null);
+		const plugin = createPlugin(store);
+		await plugin.changePassword('ghost', 'bad', 'new', jest.fn());
+		expect(store.setLoginAttempt).not.toHaveBeenCalled();
+	});
+
+	test('changePassword 成功即清除残留的失败计数与锁定窗口', async () => {
+		const store = mockStore();
+		store.findByCredentials.mockReturnValue({ id: 7, username: 'alice' });
+		const plugin = createPlugin(store);
+		const cb = jest.fn();
+		await plugin.changePassword('alice', 'old', 'new', cb);
+		expect(store.clearLoginAttempt).toHaveBeenCalledWith('alice');
+		expect(cb).toHaveBeenCalledWith(null, []);
+	});
+
 	test('allow_access 拒绝匿名访问', async () => {
 		const store = mockStore();
 		const plugin = createPlugin(store);
@@ -370,6 +430,54 @@ describe('AuthSqlitePlugin', () => {
 		const cb = jest.fn();
 		await plugin.allow_access({ name: 'alice' } as any, { name: 'pkg' }, cb);
 		expect(cb).toHaveBeenCalledWith(null, true);
+	});
+
+	test('allow_access 账号被禁用：持有效 token 也拒绝并记 access.disabled', async () => {
+		const store = mockStore();
+		store.findByUsername.mockReturnValue({
+			id: 1,
+			username: 'alice',
+			disabled_at: '2026-01-01T00:00:00.000Z',
+			password_changed_at: new Date().toISOString(),
+		});
+		store.isPackageGranted.mockReturnValue(true);
+		const plugin = createPlugin(store);
+		const cb = jest.fn();
+		await plugin.allow_access({ name: 'alice' } as any, { name: 'pkg' }, cb);
+		// 状态门禁优先于包授权判定：禁用账号不应继续拿到授权结论
+		expect(store.isPackageGranted).not.toHaveBeenCalled();
+		const [error, result] = cb.mock.calls[0];
+		expect(result).toBe(false);
+		expect(error.status).toBe(403);
+		expect(error.message).toContain('已被禁用');
+		expect(store.recordAuditEvent).toHaveBeenLastCalledWith('access.disabled', {
+			username: 'alice',
+			packageName: 'pkg',
+		});
+	});
+
+	test('allow_access 口令过期：包级操作一律拒绝并记 access.expired', async () => {
+		const store = mockStore();
+		store.findByUsername.mockReturnValue({
+			id: 1,
+			username: 'alice',
+			disabled_at: null,
+			password_changed_at: new Date(Date.now() - 100 * 86_400_000).toISOString(),
+		});
+		store.isPackageGranted.mockReturnValue(true);
+		const plugin = createPlugin(store, buildConfig({ password_max_age_days: 90 }));
+		const cb = jest.fn();
+		await plugin.allow_access({ name: 'alice' } as any, undefined as any, cb);
+		expect(store.isPackageGranted).not.toHaveBeenCalled();
+		const [error, result] = cb.mock.calls[0];
+		expect(result).toBe(false);
+		expect(error.status).toBe(403);
+		expect(error.message).toContain('密码已过期');
+		// 包名为空（无 name）时审计字段应回落为空串，而不是 undefined
+		expect(store.recordAuditEvent).toHaveBeenLastCalledWith('access.expired', {
+			username: 'alice',
+			packageName: '',
+		});
 	});
 
 	test('allow_publish 授权不匹配时拒绝', async () => {
@@ -740,6 +848,39 @@ describe('AuthSqlitePlugin', () => {
 		const [error, result] = cb.mock.calls[0];
 		expect(result).toBe(false);
 		expect(error?.message).toContain('新密码不能与旧密码相同');
+	});
+
+	test('changePassword 账号被禁用时拒绝改密', async () => {
+		const store = mockStore();
+		store.findByCredentials.mockReturnValue({
+			id: 7,
+			username: 'alice',
+			disabled_at: '2026-01-01T00:00:00.000Z',
+			password_changed_at: new Date().toISOString(),
+		});
+		const plugin = createPlugin(store);
+		const cb = jest.fn();
+		await plugin.changePassword('alice', 'old', 'new', cb);
+		expect(store.updatePassword).not.toHaveBeenCalled();
+		const [error, result] = cb.mock.calls[0];
+		expect(result).toBe(false);
+		expect(error?.message).toContain('已被禁用');
+		expect(store.recordAuditEvent).toHaveBeenLastCalledWith('auth.disabled', { username: 'alice' });
+	});
+
+	test('changePassword 允许过期账号改密（这是解除过期的唯一自助途径）', async () => {
+		const store = mockStore();
+		store.findByCredentials.mockReturnValue({
+			id: 7,
+			username: 'alice',
+			disabled_at: null,
+			password_changed_at: new Date(Date.now() - 100 * 86_400_000).toISOString(),
+		});
+		const plugin = createPlugin(store, buildConfig({ password_max_age_days: 90 }));
+		const cb = jest.fn();
+		await plugin.changePassword('alice', 'old', 'new', cb);
+		expect(store.updatePassword).toHaveBeenCalled();
+		expect(cb.mock.calls[0][0]).toBeNull();
 	});
 
 	test('password_max_age_days：过期账号认证被拒并记录 auth.expired', async () => {
